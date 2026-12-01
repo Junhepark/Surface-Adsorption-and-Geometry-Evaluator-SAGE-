@@ -13,6 +13,7 @@ from typing import Iterable, Sequence
 
 import numpy as np
 from ase import Atoms
+from ase.geometry import find_mic
 
 from ocp_app.core.co2rr_geometry import orient_co2rr_template
 from ocp_app.core.co2rr_registry import (
@@ -87,13 +88,9 @@ def _mic_delta(slab: Atoms, p0: np.ndarray, p1: np.ndarray) -> np.ndarray:
     """Return minimum-image p1-p0, wrapping x/y only."""
     d = np.asarray(p1, dtype=float).reshape(3) - np.asarray(p0, dtype=float).reshape(3)
     try:
-        cell = np.asarray(slab.get_cell(), dtype=float)
-        frac = np.linalg.solve(cell.T, d)
         pbc = np.asarray(slab.get_pbc(), dtype=bool)
-        for ax in (0, 1):
-            if bool(pbc[ax]):
-                frac[ax] -= np.round(frac[ax])
-        return frac @ cell
+        vector, _ = find_mic(d, slab.get_cell(), [bool(pbc[0]), bool(pbc[1]), False])
+        return np.asarray(vector, dtype=float)
     except Exception:
         return d
 

@@ -13,7 +13,41 @@ inspectable, and easier to operate.
 
 ---
 
-## Version focus: SAGE v1.1.0
+## Latest release: SAGE v1.2.0
+
+SAGE v1.2.0 adds a dedicated CO₂ capture mode and expands adsorption workflows
+across metal, oxide, and MOF systems.
+
+- **CO₂ capture:** compare CO₂ binding across dry, hydrated, and OH-containing
+  metal/oxide interfaces, including competing states and regeneration endpoints.
+- **MOF adsorption:** prepare layered surfaces or periodic pores, select representative
+  sites, and compare neutral CO₂/H₂O adsorption and coadsorption using UMA/ODAC.
+- **Surface preparation:** explicit orientation checks, local substitution/adatom
+  geometry, and adsorption-site previews.
+- **Model consistency:** shared UMA routing and calculator-specific reference caches;
+  retain the legacy UMA 1.1 benchmark profile for comparisons with earlier work.
+- **VOC screening:** updated acetone fragment descriptors and numerical state-energy maps.
+
+### Runtime and entrypoints
+
+Use **Python 3.11–3.14**. The current runtime pins `fairchem-core==2.23.0` and uses
+UMA 1.2 (`uma-s-1p2p1`) with reaction/material-specific tasks. Model access is still
+required through the official Hugging Face repository. The existing geometry and
+Materials Project version constraints are preserved.
+
+```bash
+python -m pip install -r requirements.txt
+streamlit run app/Home.py
+# Standalone prepared-slab capture workflow:
+streamlit run app/SAGE_capture.py
+```
+
+The MOF quantitative route covers neutral CO₂/H₂O local adsorption; acid/basic
+structural candidates remain available for review. Endpoint and adsorption-energy
+comparisons retain their stated reference basis. See [release notes](docs/releases/v1.2.0.md)
+for the changes and validation scope.
+
+## OER workflow background (v1.1.0)
 
 SAGE v1.1.0 extends the original HER-oriented workflow with a **confidence-aware OER screening branch**.
 The update separates metal and oxide OER workflows because clean metallic surfaces and metal-oxide surfaces
@@ -79,6 +113,7 @@ preprocessing and interpretation rather than from the energy model alone.
 
 - Metals
 - Selected oxide surfaces
+- MOFs (neutral CO₂/H₂O adsorption workflow)
 
 ### Supported reaction modes
 
@@ -542,7 +577,7 @@ In oxide mode, final interpretation should always retain explicit user judgment 
 
 ## Dependencies
 
-- Python >= 3.10
+- Python 3.11–3.14
 - ASE
 - pymatgen
 - CHGNet

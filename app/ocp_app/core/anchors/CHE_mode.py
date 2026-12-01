@@ -13,7 +13,9 @@ from ase.constraints import FixAtoms
 from ase.optimize import BFGS
 from ase.geometry import find_mic
 
-from ocp_app.core.gas_refs import get_h2_ref
+from ocp_app.core.gas_refs import get_h2_ref, reference_cache_signature
+from ocp_app.core.uma_runtime import reaction_model, current_model_profile
+from ocp_app.core.postprocess import convergence_mask
 from ocp_app.core.co2rr_registry import (
     CO2RRBindingVariant,
     CO2RR_TEMPLATE_FILES,
@@ -38,11 +40,10 @@ from ocp_app.core.ads_sites import (
     detect_oxide_oer_cation_sites,
     oxide_oer_slab_suitability,
     select_representative_sites,
-    ANION_SYMBOLS,
+    ANION_SYMBOLS, CATION_EXCLUDED_SYMBOLS,
 )
 from ocp_app.core.anchors.common import (
     calc,
-    MODEL_NAME,
     DEVICE,
     ZPE_CORR,
     TDS_CORR,
@@ -545,12 +546,17 @@ def _load_or_compute_gas_refs(
     cache_path = Path(GROOT) / "gas_refs.json"
     gas_E: Dict[str, float] = {}
     src: Dict[str, str] = {}
+    cache_files = {s: Path(ref_dir) / f'{s}_box.cif' for s in required_u}
+    cache_settings = {'steps': int(steps), 'fmax': float(fmax), 'cell': float(cell),
+                      'allow_ase_fallback': bool(allow_ase_fallback)}
+    cache_signature = reference_cache_signature(calc, cache_files, cache_settings)
 
     if bool(use_cache) and cache_path.is_file():
         try:
             cached = json.loads(cache_path.read_text())
-            if isinstance(cached, dict):
-                for k, v in cached.items():
+            if (isinstance(cached, dict) and cache_signature is not None
+                    and cached.get('cache_signature') == cache_signature):
+                for k, v in cached.get('energies', {}).items():
                     try:
                         gas_E[str(k).upper()] = float(v)
                         src[str(k).upper()] = "cache"
@@ -576,7 +582,9 @@ def _load_or_compute_gas_refs(
             src[str(k).upper()] = "computed"
         if bool(use_cache):
             try:
-                cache_path.write_text(json.dumps(gas_E, indent=2))
+                cache_path.write_text(json.dumps({
+                    'cache_signature': reference_cache_signature(calc, cache_files, cache_settings),
+                    'energies': gas_E}, indent=2))
             except Exception:
                 pass
 
@@ -754,7 +762,8 @@ def _prepare_slab(
         d.mkdir(parents=True, exist_ok=True)
 
     # Slab PBC + vacuum correction
-    slab_u_raw = ensure_pbc3(read(user_slab_cif), vac_z=vac_z)
+    from ..structure_input import read_structure_input
+    slab_u_raw = ensure_pbc3(read_structure_input(user_slab_cif), vac_z=vac_z)
     write(UROOT / "slab/user_slab_raw.cif", slab_u_raw)
     vac_warning = bool(vac_z < VAC_WARN_MIN)
 
@@ -809,7 +818,7 @@ def _prepare_slab(
     )
 
 
-def _build_target_sites(
+def _build_extended_co2rr_target_sites(
     mtype: str,
     slab_u_rel,
     sites: Iterable[str],
@@ -937,7 +946,7 @@ def _build_target_sites(
                 dz=0.0,
                 extra_z=0.0,
             )
-            for idx, site in enumerate((oxide_sites or {}).values(), start=1):
+            for idx, site in enumerate(oxide_sites.values() if isinstance(oxide_sites, Mapping) else (oxide_sites or []), start=1):
                 _append_site(
                     f"o_top_{idx}",
                     site,
@@ -957,13 +966,10 @@ def _build_target_sites(
             try:
                 oxide_sites = list(detect_oxide_surface_sites(
                     slab_u_rel,
-                    add_cation_ontop=True,
-                    max_cation_sites=max(2, int(detector_limit)),
-                    include_bridge=True,
-                    include_hollow=True,
+                    max_sites_per_kind=max(2, int(detector_limit)),
                 ) or [])
-            except Exception:
-                oxide_sites = []
+            except Exception as exc:
+                raise RuntimeError(f'{reaction_mode_norm} oxide site generation failed: {exc}') from exc
 
             if requested:
                 matched = [
@@ -986,27 +992,126 @@ def _build_target_sites(
             if target_sites:
                 return target_sites
 
-        # Last-resort legacy XY fallback. This is QA-visible through seed_source.
-        xy_map = site_xy_by_layers_oxide(slab_u_rel)
-        sites_iter = list(site_names) or list(xy_map.keys())
+        raise RuntimeError(f'No indexed oxide adsorption sites for {reaction_mode_norm}; check structure or provide explicit sites.')
+
+    raise ValueError(f"Unknown mtype='{mtype}'.")
+
+
+def _build_target_sites(
+    mtype: str,
+    slab_u_rel,
+    sites: Iterable[str],
+    user_ads_sites: Optional[Mapping[str, object]],
+    reaction_mode: str = "HER",
+) -> List[Dict[str, object]]:
+    """
+    Build the final list of target-site records.
+
+    Each record preserves the human-facing site label together with the seed
+    metadata needed for post-relaxation tracking.
+    """
+    # Expanded CO2RR states need the current registry-compatible geometry sites.
+    # HER and the provisional OER path retain the v1.1.0 policy below.
+    if str(reaction_mode).strip().upper() == "CO2RR":
+        return _build_extended_co2rr_target_sites(mtype, slab_u_rel, sites, user_ads_sites, reaction_mode="CO2RR")
+    target_sites: List[Dict[str, object]] = []
+    mtype_norm = str(mtype).lower()
+    site_names = [str(s) for s in (sites or ())]
+
+    if user_ads_sites:
+        projected_sites = user_ads_sites
+        if mtype_norm == "oxide":
+            projected_sites = _project_oxide_her_sites_to_otop(
+                slab_u_rel,
+                user_ads_sites,
+                dz=0.0,
+                extra_z=0.0,
+            )
+        for label, site in projected_sites.items():
+            kind = getattr(site, "kind", "unknown")
+            pos = np.asarray(getattr(site, "position", []), dtype=float)
+            surface_indices = tuple(int(i) for i in getattr(site, "surface_indices", ()) or ())
+            if pos.shape[0] < 2:
+                continue
+            xyz = (
+                np.asarray(pos[:3], dtype=float)
+                if pos.shape[0] >= 3
+                else np.asarray([pos[0], pos[1], np.nan], dtype=float)
+            )
+            target_sites.append({
+                "site_label": str(label),
+                "site_kind": str(kind),
+                "xy": np.asarray(pos[:2], dtype=float),
+                "initial_xyz": xyz,
+                "surface_indices": surface_indices,
+                "seed_source": "user_ads_sites_projected" if mtype_norm == "oxide" else "user_ads_sites",
+            })
+        return target_sites
+
+    if mtype_norm == "metal":
+        xy_map = site_xy_by_layers_metal(slab_u_rel)
+        sites_iter = list(site_names)
+        if not sites_iter:
+            sites_iter = ["ontop", "bridge", "hollow"]
         for site_name in sites_iter:
+            if site_name in xy_map:
+                xy = np.asarray(xy_map[site_name], dtype=float)
+                target_sites.append({
+                    "site_label": str(site_name),
+                    "site_kind": str(site_name),
+                    "xy": xy,
+                    "initial_xyz": np.asarray([xy[0], xy[1], np.nan], dtype=float),
+                    "surface_indices": tuple(),
+                    "seed_source": "geometry_default",
+                })
+        return target_sites
+
+    if mtype_norm == "oxide":
+        max_sites = max(1, len(site_names)) if site_names else 6
+        oxide_sites = _generate_oxide_her_oanchor_sites(
+            slab_u_rel,
+            max_sites=int(max_sites),
+        )
+        oxide_sites = _project_oxide_her_sites_to_otop(
+            slab_u_rel,
+            oxide_sites,
+            dz=0.0,
+            extra_z=0.0,
+        )
+
+        for idx, site in enumerate(oxide_sites or [], start=1):
+            pos = np.asarray(getattr(site, "position", []), dtype=float)
+            if pos.shape[0] < 2:
+                continue
+            xyz = (
+                np.asarray(pos[:3], dtype=float)
+                if pos.shape[0] >= 3
+                else np.asarray([pos[0], pos[1], np.nan], dtype=float)
+            )
+            target_sites.append({
+                "site_label": f"o_top_{idx}",
+                "site_kind": str(getattr(site, "kind", "o_top")),
+                "xy": np.asarray(pos[:2], dtype=float),
+                "initial_xyz": xyz,
+                "surface_indices": tuple(int(i) for i in getattr(site, "surface_indices", ()) or ()),
+                "seed_source": "oxide_o_anchor",
+            })
+
+        if target_sites:
+            return target_sites
+
+        xy_map = site_xy_by_layers_oxide(slab_u_rel)
+        for site_name in site_names:
             if site_name not in xy_map:
                 continue
             xy = np.asarray(xy_map[site_name], dtype=float)
-            if xy.size < 2 or not np.isfinite(xy[:2]).all():
-                continue
             target_sites.append({
                 "site_label": str(site_name),
                 "site_kind": str(site_name),
-                "xy": np.asarray(xy[:2], dtype=float),
+                "xy": xy,
                 "initial_xyz": np.asarray([xy[0], xy[1], np.nan], dtype=float),
                 "surface_indices": tuple(),
-                "seed_source": (
-                    "oxide_her_geometry_default_fallback"
-                    if reaction_mode_norm == "HER"
-                    else f"oxide_{reaction_mode_norm.lower()}_geometry_default_fallback"
-                ),
-                "reaction_mode": reaction_mode_norm,
+                "seed_source": "geometry_default_fallback",
             })
         return target_sites
 
@@ -1064,13 +1169,7 @@ def _run_her_che(
     rows: List[Dict[str, object]] = []
     final_h_positions: List[dict[str, object] | np.ndarray] = []
 
-    target_sites = _build_target_sites(
-        mtype,
-        slab_u_rel,
-        sites,
-        user_ads_sites,
-        reaction_mode="HER",
-    )
+    target_sites = _build_target_sites(mtype, slab_u_rel, sites, user_ads_sites)
 
     if not target_sites:
         raise RuntimeError(f"No target adsorption sites were built for mtype='{mtype}'.")
@@ -1210,7 +1309,10 @@ def _run_her_che(
             "OXIDE_DESCRIPTOR_D2_CANDIDATES_CSV": (oxide_descriptor_summary or {}).get("D2_candidates_csv", ""),
             "OXIDE_DESCRIPTOR_D3_CANDIDATES_CSV": (oxide_descriptor_summary or {}).get("D3_candidates_csv", ""),
             "OXIDE_DESCRIPTOR_CAUTION": (oxide_descriptor_summary or {}).get("caution", ""),
-            "Model": MODEL_NAME,
+            "Model": calc.sage_cache_identity["model"],
+            "Task": calc.sage_cache_identity["task"],
+            "CalculationIdentity": dict(calc.sage_cache_identity),
+            "ModelProfile": current_model_profile().key,
             "Device": DEVICE,
             "warnings": {
                 "slab_relax_drop": meta_flags["slab_relax_drop"],
@@ -1330,7 +1432,8 @@ def _run_her_che(
             "initial_surface_indices": tracking["initial_surface_indices"],
             "final_surface_indices": tracking["final_surface_indices"],
             "qc_flags": ";".join(qc_flags),
-            "MODEL": MODEL_NAME,
+            "MODEL": calc.sage_cache_identity["model"],
+            "TASK": calc.sage_cache_identity["task"],
             "DEVICE": DEVICE,
             "layers": layers,
             "vac_z(Å)": vac_z,
@@ -1465,7 +1568,10 @@ def _run_her_che(
         "OXIDE_DESCRIPTOR_D2_CANDIDATES_CSV": (oxide_descriptor_summary or {}).get("D2_candidates_csv", ""),
         "OXIDE_DESCRIPTOR_D3_CANDIDATES_CSV": (oxide_descriptor_summary or {}).get("D3_candidates_csv", ""),
         "OXIDE_DESCRIPTOR_CAUTION": (oxide_descriptor_summary or {}).get("caution", ""),
-        "Model": MODEL_NAME,
+        "Model": calc.sage_cache_identity["model"],
+            "Task": calc.sage_cache_identity["task"],
+            "CalculationIdentity": dict(calc.sage_cache_identity),
+            "ModelProfile": current_model_profile().key,
         "Device": DEVICE,
         "warnings": {
             "slab_relax_drop": meta_flags["slab_relax_drop"],
@@ -1876,7 +1982,7 @@ def _relax_slab_ads(
         t0 = time.perf_counter()
         err = None
         try:
-            dyn.run(fmax=float(fmax), steps=int(steps))
+            opt_meta["converged"] = bool(dyn.run(fmax=float(fmax), steps=int(steps)))
         except Exception as e:
             err = str(e)
         t1 = time.perf_counter()
@@ -1894,12 +2000,7 @@ def _relax_slab_ads(
         opt_meta["n_steps"] = int(n_steps) if n_steps is not None else 0
 
         # converged flag (best-effort)
-        conv = None
-        try:
-            if hasattr(dyn, "converged"):
-                conv = bool(dyn.converged())
-        except Exception:
-            conv = None
+        conv = False if err else opt_meta.get("converged", False)
         opt_meta["converged"] = conv
 
         if err is not None:
@@ -1910,6 +2011,10 @@ def _relax_slab_ads(
     except Exception:
         energy = float("nan")
 
+    try:
+        opt_meta['max_force_eV_A'] = float(np.linalg.norm(slab_ads.get_forces(), axis=1).max())
+    except Exception:
+        opt_meta['max_force_eV_A'] = None
     return slab_ads, energy, opt_meta
 
 
@@ -2164,7 +2269,7 @@ def _oxygen_adsorbate_state_metrics(
 
     slab_symbols = list(slab_symbols or [])
     nearest_sym = str(slab_symbols[nearest_slab_i]) if (nearest_slab_i >= 0 and nearest_slab_i < len(slab_symbols)) else ""
-    cation_idx = [i for i, sym in enumerate(slab_symbols) if sym not in ANION_SYMBOLS]
+    cation_idx = [i for i, sym in enumerate(slab_symbols) if sym not in CATION_EXCLUDED_SYMBOLS]
     anion_idx = [i for i, sym in enumerate(slab_symbols) if sym in ANION_SYMBOLS]
     d_cation = float(np.min(np.linalg.norm(slab_coords3[np.asarray(cation_idx, int)] - anchor[None, :], axis=1))) if cation_idx else float("nan")
     d_anion = float(np.min(np.linalg.norm(slab_coords3[np.asarray(anion_idx, int)] - anchor[None, :], axis=1))) if anion_idx else float("nan")
@@ -2885,7 +2990,7 @@ def _run_co2rr_che(
             # IrO2(110) benchmarking where the active Ir_cus atom is known.
             oer_cation_sites = []
             for ci in _manual_oer_cations:
-                if 0 <= int(ci) < len(syms) and syms[int(ci)] not in ANION_SYMBOLS:
+                if 0 <= int(ci) < len(syms) and syms[int(ci)] not in CATION_EXCLUDED_SYMBOLS:
                     p_ci = pos_all[int(ci)]
                     oer_cation_sites.append(AdsSite(kind="oer_cation", position=(float(p_ci[0]), float(p_ci[1]), float(p_ci[2])), surface_indices=(int(ci),)))
         elif user_ads_sites:
@@ -2903,7 +3008,7 @@ def _run_co2rr_che(
                     if len(_sidx) != 1:
                         continue
                     _ci = int(_sidx[0])
-                    if not (0 <= _ci < len(syms)) or syms[_ci] in ANION_SYMBOLS:
+                    if not (0 <= _ci < len(syms)) or syms[_ci] in CATION_EXCLUDED_SYMBOLS:
                         continue
                     _p = np.asarray(getattr(_site, "position", pos_all[_ci]), dtype=float)
                     if _p.shape[0] < 3:
@@ -3370,11 +3475,10 @@ def _run_co2rr_che(
                         )
                     )
                     if not _is_oxygen
-                    else (
-                        float(MIGRATE_THR)
-                        if ads_clean == "O"
-                        else float(max(MIGRATE_THR, 2.5))
-                    )
+                    # v1.1.0 applies the non-CO threshold to all oxygen
+                    # intermediates, including monatomic O*. Keep OER QA
+                    # independent from the expanded CO2RR registry.
+                    else float(max(MIGRATE_THR, 2.5))
                 )
                 tracking = _resolve_site_tracking(
                     slab_only=slab_only,
@@ -3479,6 +3583,12 @@ def _run_co2rr_che(
                 elif migrated:
                     qa = "bound_migrated" if bool(oxygen_metrics.get("valid_for_oer_summary", False)) else "migrated"
 
+                if not _is_oxygen and not bool(convergence_mask(
+                    pd.DataFrame([{'ads_relax_converged': opt_meta_ads.get('converged'),
+                                   'ads_relax_error': opt_meta_ads.get('error')}]),
+                    'ads_relax_converged', 'ads_relax_error').iloc[0]):
+                    if qa in {'ok', 'migrated', 'bound_relaxed', 'bound_migrated'}:
+                        qa = 'unconverged'
                 relaxed_site = tracking["final_site_kind"]
                 if relaxed_site == "unknown":
                     relaxed_site = None
@@ -3582,7 +3692,8 @@ def _run_co2rr_che(
                     "initial_surface_indices": tracking["initial_surface_indices"],
                     "final_surface_indices": tracking["final_surface_indices"],
                     "qc_flags": ";".join(qc_flags),
-                    "MODEL": MODEL_NAME,
+                    "MODEL": calc.sage_cache_identity["model"],
+                    "TASK": calc.sage_cache_identity["task"],
                     "DEVICE": DEVICE,
                     "layers": layers,
                     "vac_z(Å)": vac_z,
@@ -3592,6 +3703,7 @@ def _run_co2rr_che(
                     "ads_relax_n_steps": int((opt_meta_ads or {}).get("n_steps", 0)),
                     "ads_relax_converged": (opt_meta_ads or {}).get("converged", None),
                     "ads_relax_error": (opt_meta_ads or {}).get("error", None),
+                    "ads_max_force_eV_A": (opt_meta_ads or {}).get("max_force_eV_A"),
                     "oer_diagnostic_mode": (opt_meta_ads or {}).get("oer_diagnostic_mode", None),
                     "oer_diagnostic_active": (opt_meta_ads or {}).get("oer_diagnostic_active", None),
                     "oer_ads_relax_steps_used": (opt_meta_ads or {}).get("oer_ads_relax_steps_used", None),
@@ -3776,7 +3888,10 @@ def _run_co2rr_che(
                 k: float(get_co2rr_adsorbate_spec(k).migration_threshold_A)
                 for k in CO2RR_TEMPLATE_FILES
             },
-            "Model": MODEL_NAME,
+            "Model": calc.sage_cache_identity["model"],
+            "Task": calc.sage_cache_identity["task"],
+            "CalculationIdentity": dict(calc.sage_cache_identity),
+            "ModelProfile": current_model_profile().key,
             "Device": DEVICE,
             "warnings": {
                 "slab_relax_drop": meta_flags["slab_relax_drop"],
@@ -3912,7 +4027,10 @@ def _run_co2rr_che(
             k: float(get_co2rr_adsorbate_spec(k).migration_threshold_A)
             for k in CO2RR_TEMPLATE_FILES
         },
-        "Model": MODEL_NAME,
+        "Model": calc.sage_cache_identity["model"],
+        "Task": calc.sage_cache_identity["task"],
+        "CalculationIdentity": dict(calc.sage_cache_identity),
+        "ModelProfile": current_model_profile().key,
         "Device": DEVICE,
         "warnings": {
             "slab_relax_drop": meta_flags["slab_relax_drop"],
@@ -3942,6 +4060,7 @@ def _run_co2rr_che(
 # ---------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------
+@reaction_model("HER", "metal")
 def run_metal_che(
     user_slab_cif: str,
     out_root: str | Path = "calc/metal_che",
@@ -3995,6 +4114,7 @@ def run_metal_che(
     )
 
 
+@reaction_model("HER", "oxide")
 def run_oxide_che(
     user_slab_cif: str,
     out_root: str | Path = "calc/oxide_che",
@@ -4048,6 +4168,7 @@ def run_oxide_che(
     )
 
 
+@reaction_model("CO2RR", "metal")
 def run_metal_co2rr_che(
     user_slab_cif: str,
     out_root: str | Path = "calc/metal_co2rr",
@@ -4079,6 +4200,7 @@ def run_metal_co2rr_che(
     )
 
 
+@reaction_model("CO2RR", "oxide")
 def run_oxide_co2rr_che(
     user_slab_cif: str,
     out_root: str | Path = "calc/oxide_co2rr",
@@ -4116,6 +4238,7 @@ def run_oxide_co2rr_che(
 # OER-oriented output names and summary metadata.
 # =====================================================================
 
+@reaction_model("OER", "metal")
 def run_metal_oer_che(
     user_slab_cif: str,
     out_root: str | Path = "calc/metal_oer",
@@ -4158,6 +4281,7 @@ def run_metal_oer_che(
     )
 
 
+@reaction_model("OER", "oxide")
 def run_oxide_oer_che(
     user_slab_cif: str,
     out_root: str | Path = "calc/oxide_oer",

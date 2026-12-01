@@ -249,7 +249,10 @@ def render_atom_picker(
     )
     st.caption("Click one colored point once. Do not drag a selection box.")
     event, clickable = _plotly_select(fig, key=f"{key}_plot")
-    for point in reversed(_selection_points(event)):
+    points = _selection_points(event)
+    click_changed = str(points) != st.session_state.get(f'{key}_last_click')
+    st.session_state[f'{key}_last_click'] = str(points)
+    for point in reversed(points if click_changed else []):
         idx = _coerce_selected_index(_point_customdata(point))
         if idx in selectable:
             selected = int(idx)
@@ -269,15 +272,13 @@ def render_atom_picker(
                 break
         except Exception:
             pass
-    if not clickable:
-        st.caption("This Streamlit version does not expose Plotly click events; use the atom-index selector below.")
-        selected = st.selectbox(
-            "Selectable atom index",
-            selectable,
-            index=(selectable.index(selected) if selected in selectable else 0),
-            format_func=lambda i: f"#{i} {atoms[int(i)].symbol} | {getattr(env_by_idx.get(int(i)), 'depth_class', '?')}",
-            key=f"{key}_legacy_select",
-        )
+    selector_key = f'{key}_exact_atom'
+    if selector_key not in st.session_state or click_changed:
+        st.session_state[selector_key] = selected
+    selected = st.selectbox('Selectable atom index', [None] + selectable,
+        format_func=lambda i: 'Choose an atom…' if i is None else
+            f"#{i} {atoms[int(i)].symbol} | {getattr(env_by_idx.get(int(i)), 'depth_class', '?')} | CN={getattr(env_by_idx.get(int(i)), 'coordination_number', '?')}",
+        key=selector_key)
     return selected
 
 
@@ -361,18 +362,19 @@ def render_adatom_site_picker(
     )
     st.caption("Click one colored point once. Do not drag a selection box.")
     event, clickable = _plotly_select(fig, key=f"{key}_plot")
-    for point in reversed(_selection_points(event)):
+    points = _selection_points(event)
+    click_changed = str(points) != st.session_state.get(f'{key}_last_click')
+    st.session_state[f'{key}_last_click'] = str(points)
+    for point in reversed(points if click_changed else []):
         idx = _coerce_selected_index(_point_customdata(point))
         if idx is not None and 0 <= int(idx) < len(sites):
             selected = int(idx)
             break
-    if not clickable:
-        st.caption("This Streamlit version does not expose Plotly click events; use the site selector below.")
-        selected = st.selectbox(
-            "Selectable site",
-            list(range(len(sites))),
-            index=(selected if selected is not None else 0),
-            format_func=lambda i: f"site {i} | {_canonical_site_kind(sites[i].kind)} | support={sites[i].surface_indices}",
-            key=f"{key}_legacy_select",
-        )
+    selector_key = f'{key}_exact_site'
+    if selector_key not in st.session_state or click_changed:
+        st.session_state[selector_key] = selected
+    selected = st.selectbox('Selectable site', [None] + list(range(len(sites))),
+        format_func=lambda i: 'Choose a site…' if i is None else
+            f'site {i} | {_canonical_site_kind(sites[i].kind)} | support={sites[i].surface_indices}',
+        key=selector_key)
     return selected

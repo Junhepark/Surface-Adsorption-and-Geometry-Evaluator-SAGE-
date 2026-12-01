@@ -82,7 +82,18 @@ def _initialize_substitution(
     if not apply_local_adjustment:
         child = atoms.copy()
         child[int(target_index)].symbol = str(dopant)
+        chemical = {}
+        if material_class == 'oxide':
+            chemical = substitution_sublattice_compatibility(atoms, host=str(host), dopant=str(dopant))
+            suggestions = suggested_substitution_oxidation_states(atoms, host=str(host), dopant=str(dopant),
+                host_role=chemical['host_role'], dopant_role=chemical['dopant_role'])
+            host_oxidation_state = host_oxidation_state if host_oxidation_state is not None else suggestions.get('host_oxidation_state')
+            dopant_oxidation_state = dopant_oxidation_state if dopant_oxidation_state is not None else suggestions.get('dopant_oxidation_state')
+            chemical.update(host_oxidation_state=host_oxidation_state, dopant_oxidation_state=dopant_oxidation_state,
+                charge_mismatch=(float(dopant_oxidation_state)-float(host_oxidation_state))
+                if host_oxidation_state is not None and dopant_oxidation_state is not None else None)
         return child, {
+            **chemical,
             "material_class": material_class,
             "method": "keep_host_lattice_positions",
             "applied": False,

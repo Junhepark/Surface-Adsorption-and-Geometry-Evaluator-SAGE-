@@ -1,6 +1,8 @@
 import inspect
 
 import numpy as np
+from ase import Atoms
+from ase.geometry import find_mic
 
 from ocp_app.core.ads_sites import AdsSite, _oxide_o_based_ads_position
 
@@ -92,6 +94,24 @@ def _top_surface_o_indices(atoms, z_window: float = 2.2, min_expand_to: float = 
     # fallback: highest oxygen only
     i_best = int(o_idx[np.argmax(z[o_idx])])
     return [i_best]
+
+
+def _o_anchor_accessible(atoms, index, bond_length=1.0):
+    """D1 uses a vertical O-H probe: reject O buried under a decorated cluster."""
+    anchor = atoms.positions[int(index)]
+    seed = anchor + np.array([0., 0., float(bond_length)])
+    pbc = atoms.get_pbc()
+    vectors, distances = find_mic(atoms.positions - seed, atoms.cell,
+                                 [bool(pbc[0]), bool(pbc[1]), False])
+    floors = np.array([.80 if i == int(index) else
+                       1.10 if a.symbol == 'O' else .80 if a.symbol == 'H' else 1.45
+                       for i, a in enumerate(atoms)])
+    if np.any(distances < floors):
+        return False
+    along = np.clip(vectors[:, 2], 0., max(4., float(np.ptp(atoms.positions[:, 2])) + 2.))
+    remainder = vectors.copy()
+    remainder[:, 2] -= along
+    return bool(np.all(np.linalg.norm(remainder, axis=1) >= floors - 1e-8))
 
 
 def _generate_oxide_her_oanchor_sites(
@@ -191,6 +211,14 @@ def _project_single_oxide_her_site_to_otop(atoms, site, dz: float = 1.0, extra_z
 
     x, y, z = [float(v) for v in pos[int(anchor_idx)]]
     return AdsSite(kind='anion_ontop', position=(x, y, z + float(dz) + float(extra_z)), surface_indices=(int(anchor_idx),))
+
+
+def add_oxide_her_h_seed(atoms, site, bond_length=1.0):
+    """Preserve the explicit D1 O anchor instead of reselecting an O by XY."""
+    projected = _project_single_oxide_her_site_to_otop(atoms, site, dz=bond_length)
+    result = atoms.copy()
+    result += Atoms('H', positions=[projected.position])
+    return result
 
 
 def _project_oxide_her_sites_to_otop(atoms, sites, dz: float = 1.0, extra_z: float = 0.0):

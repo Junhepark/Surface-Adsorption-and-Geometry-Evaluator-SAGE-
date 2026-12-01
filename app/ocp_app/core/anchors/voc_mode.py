@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+from ocp_app.core.uma_runtime import reaction_model, current_model_profile
+
 import json
 import math
 import time
 from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Tuple
+from uuid import uuid4
 
 import numpy as np
 import pandas as pd
 from ase import Atoms, Atom
+from ase.build import molecule
 from ase.io import read, write
 from ase.optimize import BFGS
 from ase.constraints import FixAtoms, FixCartesian
@@ -19,11 +23,10 @@ from ocp_app.core.ads_sites import (
     detect_metal_111_sites,
     detect_oxide_surface_sites,
     select_representative_sites,
-    ANION_SYMBOLS,
+    ANION_SYMBOLS, CATION_EXCLUDED_SYMBOLS,
 )
 from ocp_app.core.anchors.common import (
     calc,
-    MODEL_NAME,
     DEVICE,
     ensure_pbc3,
     build_relax_constraints,
@@ -37,6 +40,7 @@ from ocp_app.core.anchors.CHE_mode import (
     _safe_float,
     STANDARD_CHE_CORR,
 )
+from ocp_app.core.gas_refs import reference_cache_signature
 from ocp_app.core.voc_registry import (
     VOC_PRESETS,
     VOC_ADSORBATES,
@@ -237,11 +241,15 @@ def _top_z(atoms: Atoms) -> float:
     return float(np.max(atoms.get_positions()[:, 2]))
 
 
-def _nearest_surface_distance(slab: Atoms, ads_coords: np.ndarray) -> float:
+def _nearest_surface_distance(slab: Atoms, ads_coords: np.ndarray, *, periodic: bool = False) -> float:
     if slab is None or len(slab) == 0 or ads_coords is None or ads_coords.size == 0:
         return float("nan")
     sp = np.asarray(slab.get_positions(), dtype=float)
-    d = np.linalg.norm(ads_coords[:, None, :] - sp[None, :, :], axis=2)
+    delta = ads_coords[:, None, :] - sp[None, :, :]
+    if periodic:
+        _, distances = find_mic(delta.reshape(-1, 3), slab.cell, pbc=(True, True, False))
+        return float(np.min(distances))
+    d = np.linalg.norm(delta, axis=2)
     return float(np.min(d))
 
 
@@ -480,7 +488,7 @@ def _add_metal_her_like_h_seed(
 # -----------------------------------------------------------------------------
 
 def _is_oxide_cation_symbol(sym: str) -> bool:
-    return str(sym) not in ANION_SYMBOLS
+    return str(sym) not in CATION_EXCLUDED_SYMBOLS
 
 
 def _surface_indices_by_z_window(atoms: Atoms, *, z_window: float = 4.0) -> list[int]:
@@ -732,11 +740,25 @@ def _state_allowed_on_oxide_site(state: str, site_rec: Mapping[str, object]) -> 
     return cls in set(allowed_oxide_site_classes_for_state(state))
 
 
+def find_acetone_oxide_sites(slab: Atoms, policy: str) -> list[dict]:
+    """Reuse the oxide router's representative cation sites for each element."""
+    records = [
+        record for record in _generate_routed_oxide_voc_sites(slab, policy=policy)
+        if record["oxide_site_class"] == "cation_top" and not record["site_taxonomy_warning"]
+    ]
+    return [
+        dict(record, site_label=f"{record['site_label']}_{index}", oxide_site_policy=policy)
+        for index, record in enumerate(records)
+    ]
+
+
 # -----------------------------------------------------------------------------
 # Adsorbate template loading / placement
 # -----------------------------------------------------------------------------
 
-def _load_voc_template(ads_key: str, ref_dir: str | Path = "ref_gas") -> Tuple[Atoms, dict]:
+def _load_voc_template(
+    ads_key: str, ref_dir: str | Path = "ref_gas", *, ase_fallback: bool = False,
+) -> Tuple[Atoms, dict]:
     key = clean_adsorbate_label(ads_key)
     if key == "H":
         return Atoms("H", positions=[[0.0, 0.0, 0.0]], cell=[15.0, 15.0, 15.0], pbc=True), {"anchor_mode": "atom0"}
@@ -747,9 +769,15 @@ def _load_voc_template(ads_key: str, ref_dir: str | Path = "ref_gas") -> Tuple[A
     if template is None:
         raise ValueError(f"Unsupported VOC adsorbate template: {ads_key!r}")
 
-    path = resolve_ref_gas_template(str(template), ref_dir=ref_dir)
-
-    atoms = read(str(path)).copy()
+    try:
+        path = resolve_ref_gas_template(str(template), ref_dir=ref_dir)
+    except FileNotFoundError:
+        if not ase_fallback:
+            raise
+        atoms = molecule(key)
+        template = f"ASE/g2:{key}"
+    else:
+        atoms = read(str(path)).copy()
     spec = VOC_ADSORBATES.get(key)
     meta = {
         "ads_key": key,
@@ -805,7 +833,7 @@ def _anchor_indices_and_position(mol: Atoms, ads_key: str, anchor_mode: str | No
     if mode in {"carbonyl_o", "aldehyde_o", "o_atom"} and o_idx:
         oi = _nearest_o_to_c()
         if oi is not None:
-            return pos[oi].copy(), (int(oi),), "carbonyl_o" if key == "CH3CHO" else "o_atom"
+            return pos[oi].copy(), (int(oi),), "carbonyl_o" if key in {"CH3CHO", "CH3CO"} else "o_atom"
 
     if mode in {"carbonyl_c", "acyl_c", "carboxyl_c", "c_atom"} and c_idx:
         ci = _nearest_c_to_o()
@@ -913,8 +941,8 @@ def _direction_position_for_upright(mol: Atoms, ads_key: str, anchor_indices: Tu
         d = np.linalg.norm(pos[indices] - anchor_center[None, :], axis=1)
         return int(indices[int(np.argmin(d))])
 
-    if key == "CH3CHO":
-        # O-down aldehyde seed: carbonyl C should point away from the surface.
+    if key == "CH3CHO" or (key == "CH3CO" and anchors[0] in o_idx):
+        # O-down carbonyl seed: carbonyl C should point away from the surface.
         ci = nearest(c_idx)
         if ci is not None:
             return pos[ci].copy()
@@ -957,6 +985,16 @@ def _direction_position_for_upright(mol: Atoms, ads_key: str, anchor_indices: Tu
         ci = nearest(c_idx)
         if ci is not None:
             return pos[ci].copy()
+
+    if key == "CH3" and len(h_idx) == 3:
+        hydrogen_positions = pos[h_idx]
+        direction = hydrogen_positions.mean(axis=0) - anchor_center
+        if np.linalg.norm(direction) < 0.05:
+            direction = np.cross(
+                hydrogen_positions[1] - hydrogen_positions[0],
+                hydrogen_positions[2] - hydrogen_positions[0],
+            )
+        return anchor_center + direction
 
     if non_anchor:
         return pos[non_anchor].mean(axis=0)
@@ -1102,7 +1140,7 @@ def _select_surface_oxygen_for_reduction_h(
 
         raw: list[tuple[float, float, int]] = []  # (dxy, dz_from_top, index)
         for i, (sym, p) in enumerate(zip(syms, pos)):
-            if str(sym) not in ANION_SYMBOLS:
+            if str(sym) != "O":
                 continue
             dz_from_top = zmax - float(p[2])
             if dz_from_top > float(z_window):
@@ -1456,10 +1494,7 @@ def _anchor_slab_distance(slab: Atoms, atoms_rel: Atoms, group: dict) -> float:
         anchor = _anchor_center_xyz(atoms_rel, group)
         if not np.all(np.isfinite(anchor)):
             return float("nan")
-        sp = np.asarray(slab.get_positions(), dtype=float)
-        if sp.size == 0:
-            return float("nan")
-        return float(np.min(np.linalg.norm(sp - anchor[None, :], axis=1)))
+        return _nearest_surface_distance(slab, anchor[None, :], periodic=bool(group.get("periodic_contact")))
     except Exception:
         return float("nan")
 
@@ -1507,6 +1542,7 @@ def _lift_adsorbate_clear_of_slab(
     min_dist_A: float = 1.00,
     step_A: float = 0.15,
     max_lift_A: float = 1.50,
+    periodic: bool = False,
 ) -> Tuple[Atoms, float, float]:
     """Lift a newly placed VOC template along +z until it does not clip the slab.
 
@@ -1515,11 +1551,11 @@ def _lift_adsorbate_clear_of_slab(
     """
     out = mol.copy()
     total = 0.0
-    dmin = _nearest_surface_distance(slab, np.asarray(out.get_positions(), dtype=float))
+    dmin = _nearest_surface_distance(slab, out.get_positions(), periodic=periodic)
     while np.isfinite(dmin) and dmin < float(min_dist_A) and total + float(step_A) <= float(max_lift_A) + 1e-12:
         out.translate([0.0, 0.0, float(step_A)])
         total += float(step_A)
-        dmin = _nearest_surface_distance(slab, np.asarray(out.get_positions(), dtype=float))
+        dmin = _nearest_surface_distance(slab, out.get_positions(), periodic=periodic)
     return out, float(total), float(dmin) if np.isfinite(dmin) else float("nan")
 
 
@@ -1561,6 +1597,7 @@ def _add_adsorbate_template(
     xy_override: Optional[np.ndarray] = None,
     height: float = 1.75,
     surface_z: Optional[float] = None,
+    fragment_anchor: Optional[str] = None,
 ) -> Tuple[Atoms, dict]:
     key = clean_adsorbate_label(ads_key)
     slab0 = ensure_pbc3(slab)
@@ -1587,8 +1624,18 @@ def _add_adsorbate_template(
             "anchor_mode": "H_atom",
         }
 
-    mol, meta = _load_voc_template(key, ref_dir=ref_dir)
-    mol_place, anchor_local, anchor_mode = _normalize_template_for_placement(mol, key, meta.get("anchor_mode"))
+    mol, meta = _load_voc_template(key, ref_dir=ref_dir, ase_fallback=fragment_anchor is not None)
+    mol_place, anchor_local, anchor_mode = _normalize_template_for_placement(
+        mol, key, fragment_anchor or meta.get("anchor_mode"),
+    )
+    if key == "CH3CO" and fragment_anchor == "carbonyl_c":
+        anchor = anchor_local[0]
+        positions = mol_place.get_positions()
+        other_heavy = [i for i, atom in enumerate(mol_place) if i != anchor and atom.symbol != "H"]
+        directions = positions[other_heavy] - positions[anchor]
+        bisector = (directions / np.linalg.norm(directions, axis=1, keepdims=True)).sum(axis=0)
+        rotation = _rotation_matrix_from_vectors(bisector, (0.0, 0.0, 1.0))
+        mol_place.set_positions((positions - positions[anchor]) @ rotation.T + positions[anchor])
     anchor_pos, _anchor_idx_check, _anchor_label_check = _anchor_indices_and_position(mol_place, key, anchor_mode=anchor_mode)
 
     mol_place.set_cell(slab0.get_cell())
@@ -1612,12 +1659,21 @@ def _add_adsorbate_template(
             step_A=0.10,
             max_lift_A=2.50,
         )
+    elif fragment_anchor is not None:
+        mol_place, lift, clearance = _lift_adsorbate_clear_of_slab(
+            slab0, mol_place, min_dist_A=1.35, periodic=True,
+        )
+        if not np.isfinite(clearance) or clearance < 1.35:
+            raise ValueError(f"{key} seed overlaps the surface near {site.kind}.")
+        target_xyz[2] += lift
+        height += lift
 
     start = len(slab0)
     out = slab0 + mol_place
     stop = len(out)
     anchor_global = tuple(int(start + i) for i in anchor_local)
-    return ensure_pbc3(out), {
+    # Keep each fragment in one periodic image so bond checks see its actual bonds.
+    return (out if fragment_anchor is not None else ensure_pbc3(out)), {
         "ads_key": key,
         "ads_start": int(start),
         "ads_stop": int(stop),
@@ -1637,6 +1693,26 @@ def _add_adsorbate_template(
         "role": str(meta.get("role", "")),
         "template_warning": str(meta.get("warning", "")),
     }
+
+
+def build_acetone_fragment_seed(
+    slab: Atoms,
+    site: AdsSite,
+    state: str,
+    *,
+    ref_dir: str | Path = "ref_gas",
+    seed: tuple[str, float] | None = None,
+) -> Tuple[Atoms, list[dict]]:
+    state = normalize_voc_state(state)
+    variants = get_voc_preset("acetone")["fragment_seeds"].get(state)
+    if not variants or (seed is not None and seed not in variants):
+        raise ValueError(f"Unsupported acetone fragment seed: {state!r}, {seed!r}")
+    anchor, height = seed or variants[0]
+    atoms, group = _add_adsorbate_template(
+        slab, site, state, ref_dir=ref_dir, height=height, fragment_anchor=anchor,
+    )
+    group["periodic_contact"] = True
+    return atoms, [group]
 
 
 def _add_state_to_slab(
@@ -1938,7 +2014,8 @@ def _relax_state_once(
     ads_groups: Optional[list[dict]],
     anchor_lock_mode: str = "xyz",
 ):
-    a0 = ensure_pbc3(atoms)
+    keep_fragment_image = policy == "normal_relax_proxy" and anchor_lock_mode == "none"
+    a0 = atoms.copy() if keep_fragment_image else ensure_pbc3(atoms)
     a = a0.copy()
     a.calc = calc
     constraints = _build_voc_constraints(
@@ -1962,11 +2039,7 @@ def _relax_state_once(
     try:
         if int(steps) > 0:
             dyn = BFGS(a, logfile=None)
-            dyn.run(fmax=float(fmax), steps=int(steps))
-            try:
-                conv = bool(dyn.converged())
-            except Exception:
-                conv = None
+            conv = bool(dyn.run(fmax=float(fmax), steps=int(steps)))
             try:
                 nsteps = int(dyn.get_number_of_steps()) if hasattr(dyn, "get_number_of_steps") else int(getattr(dyn, "nsteps", 0))
             except Exception:
@@ -2102,7 +2175,7 @@ def _relax_state(
             n_slab_atoms=n_slab,
             site_xy=site_xy,
             ads_groups=ads_groups,
-            anchor_lock_mode="xyz",
+            anchor_lock_mode="xyz" if anchor_xy_lock else "none",
         )
 
     if pol in {"local_flex_proxy"}:
@@ -2167,7 +2240,9 @@ def _ads_group_coords(atoms: Atoms, group: dict) -> Tuple[np.ndarray, list[str]]
 
 
 
-def _min_surface_distance_for_ads_atoms(slab: Atoms, coords: np.ndarray, syms: list[str], *, heavy_only: bool = True) -> float:
+def _min_surface_distance_for_ads_atoms(
+    slab: Atoms, coords: np.ndarray, syms: list[str], *, heavy_only: bool = True, periodic: bool = False,
+) -> float:
     """Minimum adsorbate-to-slab distance; optionally heavy atoms only.
 
     This is intentionally chemistry-neutral.  It asks only whether the descriptor
@@ -2182,17 +2257,13 @@ def _min_surface_distance_for_ads_atoms(slab: Atoms, coords: np.ndarray, syms: l
             ids = [i for i, s in enumerate(syms or []) if str(s).upper() != "H"]
             if ids:
                 arr = arr[ids]
-        sp = np.asarray(slab.get_positions(), dtype=float)
-        if arr.size == 0 or sp.size == 0:
-            return float("nan")
-        d = np.linalg.norm(arr[:, None, :] - sp[None, :, :], axis=2)
-        return float(np.min(d))
+        return _nearest_surface_distance(slab, arr, periodic=periodic)
     except Exception:
         return float("nan")
 
 
 
-def _nearest_slab_distance_for_points(slab: Atoms, points: np.ndarray) -> float:
+def _nearest_slab_distance_for_points(slab: Atoms, points: np.ndarray, *, periodic: bool = False) -> float:
     """Minimum distance from selected adsorbate points to any slab atom."""
     try:
         pts = np.asarray(points, dtype=float)
@@ -2200,9 +2271,7 @@ def _nearest_slab_distance_for_points(slab: Atoms, points: np.ndarray) -> float:
             return float("nan")
         if pts.ndim == 1:
             pts = pts.reshape(1, 3)
-        sp = np.asarray(slab.get_positions(), dtype=float)
-        d = np.linalg.norm(pts[:, None, :] - sp[None, :, :], axis=2)
-        return float(np.min(d))
+        return _nearest_surface_distance(slab, pts, periodic=periodic)
     except Exception:
         return float("nan")
 
@@ -2319,11 +2388,11 @@ def _reactive_group_contact_cutoffs(ads_key: str) -> tuple[float, float]:
 
 
 
-def _nearest_atom_distance_to_slab(slab: Atoms, point: np.ndarray) -> float:
+def _nearest_atom_distance_to_slab(slab: Atoms, point: np.ndarray, *, periodic: bool = False) -> float:
     """Minimum distance from one adsorbate atom/point to the slab."""
     try:
         p = np.asarray(point, dtype=float).reshape(1, 3)
-        return _nearest_slab_distance_for_points(slab, p)
+        return _nearest_slab_distance_for_points(slab, p, periodic=periodic)
     except Exception:
         return float("nan")
 
@@ -2371,7 +2440,10 @@ def _carboxyl_group_indices(coords: np.ndarray, syms: list[str]) -> tuple[int | 
         return None, []
 
 
-def _c_series_pose_metrics(slab: Atoms, coords: np.ndarray, syms: list[str], ads_key: str, support_z: float, *, route_context: str = "") -> dict:
+def _c_series_pose_metrics(
+    slab: Atoms, coords: np.ndarray, syms: list[str], ads_key: str, support_z: float,
+    *, route_context: str = "", periodic: bool = False,
+) -> dict:
     """C-containing VOC pose QA independent of site chemistry.\n\n    This supplements the generic reactive-group contact check.  It verifies that\n    C-containing descriptor states are still represented by the intended anchor\n    pose: CO* must be C-down, CH3CO* must keep the acyl C near the surface, and\n    carboxylate/carboxylic states must keep the carboxyl group near the surface.\n    It deliberately does not require cation-only contact.\n    """
     key = clean_adsorbate_label(ads_key)
     if key not in {"CO", "CH3CHO", "CH3CO", "COOH", "CH3COO", "CH3COOH"}:
@@ -2392,7 +2464,7 @@ def _c_series_pose_metrics(slab: Atoms, coords: np.ndarray, syms: list[str], ads
         def h(i):
             return float(pos[int(i), 2] - float(support_z)) if np.isfinite(float(support_z)) else float("nan")
         def d(i):
-            return _nearest_atom_distance_to_slab(slab, pos[int(i)])
+            return _nearest_atom_distance_to_slab(slab, pos[int(i)], periodic=periodic)
         valid = False
         reason = ""
         mode = key
@@ -2502,7 +2574,10 @@ def _c_series_pose_metrics(slab: Atoms, coords: np.ndarray, syms: list[str], ads
             "c_series_orientation_delta_z(Å)": float("nan"),
         }
 
-def _reactive_group_contact_metrics(slab: Atoms, coords: np.ndarray, syms: list[str], ads_key: str, support_z: float) -> dict:
+def _reactive_group_contact_metrics(
+    slab: Atoms, coords: np.ndarray, syms: list[str], ads_key: str, support_z: float,
+    *, periodic: bool = False,
+) -> dict:
     """Check whether the descriptor's reactive group is actually surface-bound.
 
     Heavy-atom minimum distance alone can be fooled by methyl/H contacts or by
@@ -2530,7 +2605,7 @@ def _reactive_group_contact_metrics(slab: Atoms, coords: np.ndarray, syms: list[
             "reactive_group_height_above_support(Å)": float("nan"),
         }
     group_pts = pts[valid_ids]
-    d_slab = _nearest_slab_distance_for_points(slab, group_pts)
+    d_slab = _nearest_slab_distance_for_points(slab, group_pts, periodic=periodic)
     if np.isfinite(float(support_z)):
         # Use the lowest reactive atom height, not COM.  Monodentate contact is
         # valid for carboxylates, so at least one reactive atom near the surface
@@ -2671,6 +2746,9 @@ def _voc_internal_broken(coords: np.ndarray, syms: list[str], ads_key: str) -> b
     if key == "CO":
         return len(idx_C) < 1 or len(idx_O) < 1 or not any_pair(idx_C, idx_O, 1.70)
 
+    if key == "CH3":
+        return len(idx_C) != 1 or len(idx_H) != 3 or any(dist(idx_C[0], i) > 1.35 for i in idx_H)
+
     if key == "COOH":
         if len(idx_C) < 1 or len(idx_O) < 2 or len(idx_H) < 1:
             return True
@@ -2785,12 +2863,16 @@ def _qa_state(slab: Atoms, atoms_rel: Atoms, groups: list[dict], relax_meta: dic
     c_anchor_dist_vals: list[float] = []
     c_anchor_height_vals: list[float] = []
     c_orientation_dz_vals: list[float] = []
+    fragment_contact = {}
 
     for g in groups:
         coords, syms = _ads_group_coords(atoms_rel, g)
         key = clean_adsorbate_label(g.get("ads_key", ""))
-        dmin_all = _nearest_surface_distance(slab, coords)
-        dmin_heavy = _min_surface_distance_for_ads_atoms(slab, coords, syms, heavy_only=(key != "H"))
+        periodic = bool(g.get("periodic_contact"))
+        dmin_all = _nearest_surface_distance(slab, coords, periodic=periodic)
+        dmin_heavy = _min_surface_distance_for_ads_atoms(
+            slab, coords, syms, heavy_only=(key != "H"), periodic=periodic,
+        )
         min_d_vals.append(dmin_all)
         min_heavy_vals.append(dmin_heavy)
 
@@ -2819,7 +2901,17 @@ def _qa_state(slab: Atoms, atoms_rel: Atoms, groups: list[dict], relax_meta: dic
         # group is near the slab; fall back to heavy-atom contact only as audit
         # metadata.  This catches floating CO*/OH*/CH3COO* while not rejecting
         # valid CO* solely because it is not cation-only.
-        rc = _reactive_group_contact_metrics(slab, coords, syms, key, support_z)
+        rc = _reactive_group_contact_metrics(slab, coords, syms, key, support_z, periodic=periodic)
+        if periodic and rc["reactive_group_contact_valid"]:
+            indices, _ = _reactive_group_local_indices(coords, syms, key)
+            delta = coords[indices, None, :] - slab.positions[None, :, :]
+            _, distances = find_mic(delta.reshape(-1, 3), slab.cell, pbc=(True, True, False))
+            contact, surface = np.unravel_index(np.argmin(distances), delta.shape[:2])
+            fragment_contact = {
+                "contact_adsorbate_element": syms[indices[contact]],
+                "contact_surface_element": slab[surface].symbol,
+                "contact_surface_index": int(surface),
+            }
         reactive_valid_vals.append(bool(rc.get("reactive_group_contact_valid", False)))
         reactive_reason_vals.append(str(rc.get("reactive_group_contact_reason", "")))
         reactive_mode_vals.append(str(rc.get("reactive_group_mode", "")))
@@ -2827,7 +2919,9 @@ def _qa_state(slab: Atoms, atoms_rel: Atoms, groups: list[dict], relax_meta: dic
         reactive_height_vals.append(_safe_float(rc.get("reactive_group_height_above_support(Å)", float("nan"))))
 
         route_context = str(g.get("voc_route_context", ""))
-        cp = _c_series_pose_metrics(slab, coords, syms, key, support_z, route_context=route_context)
+        cp = _c_series_pose_metrics(
+            slab, coords, syms, key, support_z, route_context=route_context, periodic=periodic,
+        )
         c_pose_required_vals.append(bool(cp.get("c_series_pose_required", False)))
         c_pose_valid_vals.append(bool(cp.get("c_series_pose_valid", True)))
         c_pose_reason_vals.append(str(cp.get("c_series_pose_reason", "")))
@@ -2943,6 +3037,7 @@ def _qa_state(slab: Atoms, atoms_rel: Atoms, groups: list[dict], relax_meta: dic
         "surface_bound": bool(bool(reactive_valid_vals) and all(bool(x) for x in reactive_valid_vals)),
         "adsorbate_fragmented": bool(fragmented_any),
         "fragmentation_reason": ";".join(fragmentation_notes),
+        **fragment_contact,
         "ads_lateral_disp(Å)": float(np.nanmax(disp_vals)) if disp_vals else float("nan"),
         "min_ads_slab_dist(Å)": float(np.nanmin(min_d_vals)) if min_d_vals else float("nan"),
         "min_ads_heavy_slab_dist(Å)": float(np.nanmin(min_heavy_vals)) if min_heavy_vals else float("nan"),
@@ -3221,21 +3316,6 @@ def _load_or_compute_voc_ref_energy(
             )
             return 0.5 * float(gas_E["H2"]), "0.5*H2_from_CHE_mode_fallback"
 
-    cache_path = Path(GROOT) / "voc_ads_refs.json"
-    cache: dict = {}
-    if cache_path.is_file():
-        try:
-            cache = json.loads(cache_path.read_text())
-        except Exception:
-            cache = {}
-    if key in cache:
-        try:
-            cached_E = float(cache[key])
-            if np.isfinite(cached_E):
-                return cached_E, "cache"
-        except Exception:
-            pass
-
     template = VOC_TEMPLATE_FILES.get(key)
     if template is None and key in VOC_ADSORBATES:
         template = VOC_ADSORBATES[key].template
@@ -3243,11 +3323,32 @@ def _load_or_compute_voc_ref_energy(
         raise ValueError(f"Unsupported VOC reference component: {ads_key!r}")
 
     template_path = resolve_ref_gas_template(str(template), ref_dir=ref_dir)
+    signature = reference_cache_signature(
+        calc_obj, {key: template_path},
+        {"key": key, "steps": int(steps), "fmax": float(fmax), "cell_A": 15.0, "vacuum_A": 10.0},
+    )
+    cache_path = Path(GROOT) / "voc_ads_refs.json"
+    cache = {"schema_version": 2, "references": {}}
+    if cache_path.is_file():
+        try:
+            existing = json.loads(cache_path.read_text())
+            if existing.get("schema_version") == 2 and isinstance(existing.get("references"), dict):
+                cache = existing
+        except (ValueError, AttributeError, OSError):
+            pass
+    entry = cache["references"].get(key, {})
+    if signature is not None and isinstance(entry, dict) and entry.get("cache_signature") == signature:
+        try:
+            cached_E = float(entry["energy_eV"])
+            if np.isfinite(cached_E):
+                return cached_E, "cache"
+        except (KeyError, TypeError, ValueError):
+            pass
     E, src = _compute_box_energy_for_template_file(
         template_path, calc_obj, GROOT, key=key, steps=steps, fmax=fmax
     )
 
-    cache[key] = float(E)
+    cache["references"][key] = {"energy_eV": float(E), "cache_signature": signature, "source": src}
     try:
         cache_path.write_text(json.dumps(cache, indent=2))
     except Exception:
@@ -3383,6 +3484,19 @@ def _state_ref_sum(components: Tuple[str, ...], ref_E: Dict[str, float]) -> floa
     return float(total)
 
 
+def _acetone_fragment_reference(
+    component: str, calculator, gas_root: Path, ref_dir: str | Path, E_H2: float,
+) -> tuple[float, str]:
+    """Use atom-balanced, closed-shell gas references for fragment adsorption."""
+    precursor = {"CH3CO": "CH3CHO", "CH3": "CH4", "CO": "CO"}[component]
+    energy = _get_gas_box_energies(
+        [precursor], calculator, ref_dir=ref_dir, steps=80, fmax=0.05, GROOT=gas_root,
+    )[precursor]
+    if component == "CO":
+        return float(energy), "CO(g)"
+    return float(energy - 0.5 * E_H2), f"{precursor}(g) - 0.5*H2(g)"
+
+
 
 def _infer_voc_placement_route(descriptor_states: Iterable[str]) -> str:
     """Infer route context only for placement/QC branching.
@@ -3422,13 +3536,22 @@ def _run_voc_proxy(
     oxide_voc_site_policy: str = "standard_routed",
 ):
     preset = get_voc_preset(target_voc)
+    fragment_seeds = preset.get("fragment_seeds", {})
+    if fragment_seeds:
+        target_voc = "acetone"
     if descriptor_states is None:
         descriptor_states = tuple(preset.get("default_states", ()))
     descriptor_states = tuple(normalize_voc_state(s) for s in descriptor_states if str(s).strip())
     if not descriptor_states:
         descriptor_states = tuple(preset.get("default_states", ()))
+    if fragment_seeds:
+        unsupported = set(descriptor_states) - fragment_seeds.keys()
+        if unsupported:
+            raise ValueError(f"Unsupported acetone fragment states: {', '.join(sorted(unsupported))}")
     route_key = str(voc_route or "").strip().lower()
-    if route_key not in dict(preset.get("routes", {})):
+    if fragment_seeds:
+        route_key = preset["default_route"]
+    elif route_key not in dict(preset.get("routes", {})):
         route_key = _infer_voc_placement_route(descriptor_states)
     placement_route = route_key if route_key in {"reduction", "oxidation"} else _infer_voc_placement_route(descriptor_states)
 
@@ -3455,18 +3578,21 @@ def _run_voc_proxy(
         ads_steps = 220
     fmax = 0.06 if mode_l == "fast" else 0.05
 
-    target_sites = _build_voc_target_sites(
-        mtype,
-        slab_u_rel,
-        sites,
-        user_ads_sites,
-        descriptor_states=descriptor_states,
-        oxide_voc_site_policy=oxide_voc_site_policy,
-    )
+    if fragment_seeds and mtype == "oxide" and not user_ads_sites and oxide_voc_site_policy != "geometry_representative":
+        target_sites = find_acetone_oxide_sites(slab_u_rel, oxide_voc_site_policy)
+    else:
+        target_sites = _build_voc_target_sites(
+            mtype,
+            slab_u_rel,
+            sites,
+            user_ads_sites,
+            descriptor_states=descriptor_states,
+            oxide_voc_site_policy=oxide_voc_site_policy,
+        )
     if not target_sites:
         raise RuntimeError(f"No target VOC adsorption sites were built for mtype='{mtype}'.")
 
-    # Reference energies. H uses 0.5 H2; all molecular references use box CIFs.
+    # Each descriptor and its gas references use the active run calculator.
     components_needed = set()
     for st in descriptor_states:
         components_needed.update(state_components(st))
@@ -3479,7 +3605,10 @@ def _run_voc_proxy(
     ref_src: Dict[str, str] = {}
     for comp in sorted(components_needed):
         try:
-            Eref, src = _load_or_compute_voc_ref_energy(comp, calc, GROOT, ref_dir=ref_dir, steps=80, fmax=0.05, E_H2_prepared=float(E_H2))
+            if fragment_seeds:
+                Eref, src = _acetone_fragment_reference(comp, calc, GROOT, ref_dir, float(E_H2))
+            else:
+                Eref, src = _load_or_compute_voc_ref_energy(comp, calc, GROOT, ref_dir=ref_dir, steps=80, fmax=0.05, E_H2_prepared=float(E_H2))
             ref_E[comp] = float(Eref)
             ref_src[comp] = str(src)
         except Exception as e:
@@ -3499,10 +3628,12 @@ def _run_voc_proxy(
                 if base not in eval_states:
                     eval_states.insert(0, base)
 
-    eval_items: list[tuple[str, str]] = []
-    for st in eval_states:
-        for pol in _ech_seed_policies_for_state(st):
-            eval_items.append((st, pol))
+    eval_items = [
+        (state, policy, seed)
+        for state in eval_states
+        for policy in _ech_seed_policies_for_state(state)
+        for seed in fragment_seeds.get(state, (None,))
+    ]
 
     for site_rec in target_sites:
         site: AdsSite = site_rec["site"]  # type: ignore[assignment]
@@ -3510,12 +3641,13 @@ def _run_voc_proxy(
         site_kind = str(site_rec.get("site_kind", getattr(site, "kind", "unknown")))
         site_xy = tuple(float(x) for x in np.asarray(site_rec.get("xy", site.position[:2]), dtype=float)[:2])
 
-        for state, ech_seed_policy in eval_items:
+        for state, ech_seed_policy, fragment_seed in eval_items:
             comps = state_components(state)
             state_label = normalize_voc_state(state)
             if str(mtype).lower() == "oxide" and not _state_allowed_on_oxide_site(state_label, site_rec):
                 continue
-            state_key = (site_label, state_label) if ech_seed_policy == "default" else (site_label, f"{state_label}::{ech_seed_policy}")
+            variant = fragment_seed[0] if fragment_seed else ech_seed_policy
+            state_key = (site_label, state_label if variant == "default" else f"{state_label}::{variant}")
             if state_key in per_site_state_energy:
                 continue
 
@@ -3543,12 +3675,13 @@ def _run_voc_proxy(
                 "oxide_site_elements": str(site_rec.get("oxide_site_elements", "")),
                 "oxide_site_policy": str(site_rec.get("oxide_site_policy", oxide_voc_site_policy if str(mtype).lower() == "oxide" else "")),
                 "site_taxonomy_warning": str(site_rec.get("site_taxonomy_warning", "")),
-                "MODEL": MODEL_NAME,
+                "MODEL": calc.sage_cache_identity["model"],
+                "TASK": calc.sage_cache_identity["task"],
                 "DEVICE": DEVICE,
                 "layers": int(layers),
                 "vac_z(Å)": float(vac_z),
                 "E_slab_user (eV)": float(E_slab_u),
-                "proxy_warning": VOC_PROXY_WARNING,
+                "proxy_warning": preset["warning"] if fragment_seeds else VOC_PROXY_WARNING,
                 "template_warning": "",
                 # Explicit CIF path columns are kept for all VOC rows so that
                 # the post-run viewer can open rejected/diagnostic structures
@@ -3557,7 +3690,7 @@ def _run_voc_proxy(
                 "initial_structure_cif": "",
             }
 
-            seed_suffix = "" if ech_seed_policy == "default" else f"_{_safe_label(ech_seed_policy)}"
+            seed_suffix = "" if variant == "default" else f"_{_safe_label(variant)}"
             structure_name = f"user_{_safe_label(site_label)}_{_safe_label(state_label)}{seed_suffix}.cif"
             structure_path = UROOT / "sites" / structure_name
             initial_structure_name = f"user_{_safe_label(site_label)}_{_safe_label(state_label)}{seed_suffix}_initial.cif"
@@ -3666,9 +3799,17 @@ def _run_voc_proxy(
                 continue
 
             try:
-                slab_state, groups = _add_state_to_slab(slab_u_rel, site, state_label, ref_dir=ref_dir, placement_route=placement_route, ech_seed_policy=ech_seed_policy, material_type=str(mtype))
+                if fragment_seed:
+                    slab_state, groups = build_acetone_fragment_seed(
+                        slab_u_rel, site, state_label, ref_dir=ref_dir, seed=fragment_seed,
+                    )
+                else:
+                    slab_state, groups = _add_state_to_slab(slab_u_rel, site, state_label, ref_dir=ref_dir, placement_route=placement_route, ech_seed_policy=ech_seed_policy, material_type=str(mtype))
                 try:
-                    write(initial_structure_path, slab_state)
+                    if fragment_seed:
+                        write(initial_structure_path, slab_state, wrap=False)
+                    else:
+                        write(initial_structure_path, slab_state)
                     row["initial_structure_cif"] = str(Path(initial_structure_path).resolve())
                 except Exception:
                     row["initial_structure_cif"] = ""
@@ -3702,12 +3843,18 @@ def _run_voc_proxy(
                     relaxation_scope="partial",
                     n_fix_layers=2,
                     ads_groups=groups,
-                    anchor_xy_lock=True,
+                    anchor_xy_lock=not bool(fragment_seed),
                     voc_relaxation_policy=str(voc_relaxation_policy),
                     site_xy=site_xy,
                 )
                 qa_meta = _qa_state(slab_u_rel, relaxed, groups, rmeta, initial_site_xy=site_xy)
                 qa_meta = _apply_ech_diagnostic_policy(qa_meta, comps, groups, relaxed, ech_seed_policy=ech_seed_policy)
+                if fragment_seed and _is_valid_descriptor_qa(qa_meta.get("qa")) and not rmeta.get("converged"):
+                    qa_meta["qa"] = "not_converged"
+                    qa_meta["qa_note"] = (
+                        f'{qa_meta["qa_note"]};fragment_force_tolerance_not_reached'
+                        if qa_meta["qa_note"] else "fragment_force_tolerance_not_reached"
+                    )
 
                 # Energetic proxies.
                 E_ref_sum = _state_ref_sum(comps, ref_E)
@@ -3724,10 +3871,15 @@ def _run_voc_proxy(
                     else:
                         prox_note = "base_single_state_missing_or_QA_invalid"
 
+                structure_cif = ""
                 try:
-                    write(structure_path, relaxed)
+                    if fragment_seed:
+                        write(structure_path, relaxed, wrap=False)
+                    else:
+                        write(structure_path, relaxed)
+                    structure_cif = str(structure_path.resolve())
                 except Exception:
-                    structure_path = Path("")
+                    pass
 
                 energy_payload = _masked_energy_payload(
                     comps=comps,
@@ -3742,7 +3894,7 @@ def _run_voc_proxy(
                     "ref_source": json.dumps({c: ref_src.get(c, "") for c in comps}),
                     **energy_payload,
                     "proximity_formula": prox_note,
-                    "structure_cif": str(Path(structure_path).resolve()) if str(structure_path) else "",
+                    "structure_cif": structure_cif,
                     "relax_n_steps": int(rmeta.get("n_steps", 0)),
                     "relax_converged": rmeta.get("converged", None),
                     "relax_elapsed_s": float(rmeta.get("elapsed_s", 0.0)),
@@ -3815,7 +3967,7 @@ def _run_voc_proxy(
         "voc_route": str(route_key),
         "descriptor_states": list(descriptor_states),
         "interpretation": str(preset.get("interpretation", "")),
-        "warning": VOC_PROXY_WARNING,
+        "warning": preset["warning"] if fragment_seeds else VOC_PROXY_WARNING,
         "user_slab": str(Path(user_slab_cif).resolve()),
         "relax_mode": str(relax_mode),
         "adsorbate_relax_steps": int(ads_steps),
@@ -3825,9 +3977,13 @@ def _run_voc_proxy(
         "E_slab": float(E_slab_u),
         "reference_energies": ref_E,
         "reference_sources": ref_src,
-        "Model": MODEL_NAME,
+        "Model": calc.sage_cache_identity["model"],
+        "Task": calc.sage_cache_identity["task"],
+        "CalculationIdentity": dict(calc.sage_cache_identity),
+        "ModelProfile": current_model_profile().key,
         "Device": DEVICE,
-        "MODEL": MODEL_NAME,
+        "MODEL": calc.sage_cache_identity["model"],
+        "TASK": calc.sage_cache_identity["task"],
         "DEVICE": DEVICE,
         "warnings": {
             "slab_relax_drop": bool(meta_flags.get("slab_relax_drop", False)),
@@ -3838,6 +3994,7 @@ def _run_voc_proxy(
     return str(out_csv), meta
 
 
+@reaction_model("VOC", "metal")
 def run_metal_voc_proxy(
     user_slab_cif: str,
     sites: Iterable[str] = ("fcc", "hcp", "bridge", "ontop"),
@@ -3853,7 +4010,10 @@ def run_metal_voc_proxy(
     return _run_voc_proxy(
         "metal",
         user_slab_cif,
-        Path("runs_voc_metal") / str(int(time.time())),
+        Path("runs_voc_metal") / (
+            f"{int(time.time())}_acetone_{uuid4().hex[:8]}"
+            if str(target_voc).strip().lower() == "acetone" else str(int(time.time()))
+        ),
         sites,
         vac_z=20.0,
         layers=3,
@@ -3868,6 +4028,7 @@ def run_metal_voc_proxy(
     )
 
 
+@reaction_model("VOC", "oxide")
 def run_oxide_voc_proxy(
     user_slab_cif: str,
     sites: Iterable[str] = ("fcc", "bridge", "ontop"),
@@ -3883,7 +4044,10 @@ def run_oxide_voc_proxy(
     return _run_voc_proxy(
         "oxide",
         user_slab_cif,
-        Path("runs_voc_oxide") / str(int(time.time())),
+        Path("runs_voc_oxide") / (
+            f"{int(time.time())}_acetone_{uuid4().hex[:8]}"
+            if str(target_voc).strip().lower() == "acetone" else str(int(time.time()))
+        ),
         sites,
         vac_z=20.0,
         layers=3,

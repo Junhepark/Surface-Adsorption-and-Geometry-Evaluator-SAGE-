@@ -185,9 +185,13 @@ def _selected_row_payload(row: Mapping[str, object]) -> dict[str, object]:
         "site",
         "site_kind",
         "relaxed_site",
+        "contact_adsorbate_element",
+        "contact_surface_element",
+        "contact_surface_index",
         "initial_structure_cif",
         "structure_cif",
         "MODEL",
+        "TASK",
         "DEVICE",
         "relax_n_steps",
         "relax_converged",
@@ -263,6 +267,14 @@ def build_voc_pathway_summary(
         )
         edges.append(edge)
 
+    warning = (
+        "Node numbers are selected QA-valid ΔE_proxy values. Color encodes only the numerical value: "
+        "blue = more negative, white = near 0 eV, red = more positive; gray = no QA-valid value. "
+        "The map does not predict products, selectivity, reaction-step energies, barriers, or CO2 formation."
+    )
+    if preset.get("fragment_seeds"):
+        warning = f"{preset['warning']} {warning}"
+
     return {
         "schema_version": 2,
         "mode": "VOC_STATE_ENERGY_MAP",
@@ -284,11 +296,7 @@ def build_voc_pathway_summary(
         # Kept empty for backward-compatible consumers. SAGE does not infer products here.
         "products": [],
         "selected_states": list(selected_by_state.values()),
-        "warning": (
-            "Node numbers are selected QA-valid ΔE_proxy values. Color encodes only the numerical value: "
-            "blue = more negative, white = near 0 eV, red = more positive; gray = no QA-valid value. "
-            "The map does not predict products, selectivity, reaction-step energies, barriers, or CO2 formation."
-        ),
+        "warning": warning,
     }
 
 

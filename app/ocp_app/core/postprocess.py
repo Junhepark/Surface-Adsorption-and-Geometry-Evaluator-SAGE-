@@ -20,7 +20,20 @@ def split_reliable_unreliable(df, dE_thresh=3.0, disp_thresh=1.0):
     return df[~mask].copy(), df[mask].copy()
 
 def _normalize_text_series(s: pd.Series) -> pd.Series:
-    return s.astype(str).str.strip().str.lower()
+    # Use one explicit null token across pandas versions/string dtypes.
+    return s.map(lambda value: 'none' if pd.isna(value) else str(value)).astype('object').str.strip().str.lower()
+
+
+def convergence_mask(df: pd.DataFrame, column: str, error_column: str | None = None,
+                     *, require_column: bool = True) -> pd.Series:
+    """Only explicit successful convergence counts as a relaxed result."""
+    if column not in df.columns:
+        return pd.Series(not require_column, index=df.index, dtype=bool)
+    mask = df[column].astype(str).str.strip().str.lower().isin(['true', '1', 'yes'])
+    if error_column and error_column in df.columns:
+        errors = df[error_column].fillna('').astype(str).str.strip().str.lower()
+        mask &= errors.isin(['', 'none', 'nan'])
+    return mask
 
 
 def _boolish_series(df: pd.DataFrame, col: str, default: bool = False) -> pd.Series:
@@ -353,22 +366,6 @@ def co2rr_apply_qa_policy(df: pd.DataFrame, disp_thresh: float = 0.8) -> pd.Data
     # Normalize / infer qa
     if "qa" in out.columns:
         out["qa"] = _normalize_text_series(out["qa"])
-        # Reclassify obviously detached rows even if an older backend labeled
-        # them only as migrated.  This protects old cached/result CSVs.
-        if "min_ads_slab_dist(Å)" in out.columns:
-            dmin = pd.to_numeric(out["min_ads_slab_dist(Å)"], errors="coerce")
-            out.loc[dmin < 0.90, "qa"] = "invalid"
-            out.loc[dmin > 2.75, "qa"] = "desorbed"
-        if "reactive_ads_distance(Å)" in out.columns:
-            rdist = pd.to_numeric(out["reactive_ads_distance(Å)"], errors="coerce")
-            out.loc[rdist > 3.25, "qa"] = "separated"
-        for ecol in ("ΔE_proxy (eV)", "ΔE_ads_user (eV)", "ΔE_raw_proxy_diagnostic (eV)"):
-            if ecol in out.columns:
-                ev = pd.to_numeric(out[ecol], errors="coerce")
-                out.loc[(~np.isfinite(ev)) | (ev.abs() > 10.0), "qa"] = "crashed"
-        if "surface_distorted" in out.columns:
-            sd = out["surface_distorted"].astype(str).str.lower().isin(["true", "1", "yes"])
-            out.loc[sd & out["qa"].isin(["ok", "ok_single_point_proxy", "ok_short_relax_proxy", "ok_normal_relax_proxy", "ok_local_flex_proxy", "ok_rigid_proxy", "ok_frozen_pose_proxy", "ok_axis_locked_proxy"]), "qa"] = "surface_distorted"
     else:
         qa = pd.Series("ok", index=out.index, dtype="object")
 
@@ -437,6 +434,8 @@ def voc_apply_qa_policy(df: pd.DataFrame, disp_thresh: float = 1.2) -> pd.DataFr
         out["qa"] = _normalize_text_series(out["qa"])
     else:
         out["qa"] = "ok"
+    unconverged = out["qa"].eq("not_converged")
+    original_qa_note = _string_series(out, "qa_note", default="")
 
     hard_reject = pd.Series(False, index=out.index)
     reasons = pd.Series("", index=out.index, dtype="object")
@@ -714,6 +713,9 @@ def voc_apply_qa_policy(df: pd.DataFrame, disp_thresh: float = 1.2) -> pd.DataFr
         desc_valid = out["descriptor_energy_valid"].astype(str).str.lower().isin(["true", "1", "yes"])
         # For old rows this may be stale, but for current backend it should be respected.
         reliable_mask &= desc_valid
+    out.loc[unconverged, "qa"] = "not_converged"
+    out.loc[unconverged, "qa_note"] = original_qa_note.loc[unconverged]
+    reliable_mask &= ~unconverged
     out["reliability"] = np.where(reliable_mask, "reliable", "unreliable")
     ech_diag = _voc_ech_row_mask(out) & out["qa"].astype(str).str.lower().eq("ech_diagnostic_valid")
     if "descriptor_energy_valid" in out.columns:

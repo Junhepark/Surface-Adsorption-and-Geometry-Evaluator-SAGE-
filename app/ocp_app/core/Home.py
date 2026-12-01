@@ -36,6 +36,9 @@ from ocp_app.core.anchors.voc_mode import (
     run_oxide_voc_proxy,
 )
 from ocp_app.core.voc_registry import VOC_PRESETS, get_voc_preset
+from ocp_app.ui.capture_view import render_capture_workflow
+from ocp_app.ui.model_view import render_model_selection, render_result_model
+from ocp_app.core.result_files import current_oer_summary_path
 from ocp_app.core.cifgen import (
     BulkSource,
     BulkSpec,
@@ -61,6 +64,7 @@ from ocp_app.core.conditioning import (
     _suggest_conditioning_params,
     _get_conditioned_slab,
 )
+from ocp_app.core.anchors.oxide_interface_her import generate_interface_metal_targets, add_interface_h_seed, H_SEED_POLICY
 from ocp_app.core.anchors.oxide_her import (
     _oxide_o_based_ads_position_compat,
     _pbc_min_image_xy_distance_sq,
@@ -68,6 +72,7 @@ from ocp_app.core.anchors.oxide_her import (
     _generate_oxide_her_oanchor_sites,
     _project_single_oxide_her_site_to_otop,
     _project_oxide_her_sites_to_otop,
+    add_oxide_her_h_seed,
 )
 from ocp_app.core.structure_ops import (
     atoms_to_cif_string,
@@ -1137,7 +1142,7 @@ with st.sidebar:
 
     reaction_mode = st.radio(
         "Reaction mode",
-        ["HER (ΔG_H)", "CO₂RR (ΔG_ads)", "OER competition (OOH/O/OH)", "VOCs (ΔE_proxy)"],
+        ["HER (ΔG_H)", "CO₂RR (ΔG_ads)", "OER competition (OOH/O/OH)", "VOCs (ΔE_proxy)", "CO₂ capture (surface storage)"],
         horizontal=False,
         help=(
             "HER: H* adsorption free energy | CO₂RR: COOH*/CO*/HCOO*/OCHO* | "
@@ -1148,7 +1153,10 @@ with st.sidebar:
     is_her = reaction_mode.startswith("HER")
     is_oer = reaction_mode.startswith("OER")
     is_voc = reaction_mode.startswith("VOCs")
+    is_capture = reaction_mode.startswith("CO₂ capture")
     is_oxygen = is_oer
+    _model_reaction = "HER" if is_her else "OER" if is_oer else "VOC" if is_voc else "CAPTURE" if is_capture else "CO2RR"
+    selected_model_profile = render_model_selection(_model_reaction, mtype)
 
     relax_mode = st.selectbox(
         "Relaxation level (OCP)",
@@ -1211,6 +1219,10 @@ with st.sidebar:
         else:
             oer_relaxation_mode = "short_relax"
             oer_manual_cation_indices_text = ""
+    elif is_capture:
+        co2_ads = []
+        orr_ads = []
+        st.caption("CO₂ capture: evaluate surface O/OH and water competition, and the formation of captured species, after Step 2.")
     elif is_voc:
         co2_ads = []
         orr_ads = []
@@ -2207,6 +2219,16 @@ else:
                 st.success("pbc_z=False applied (temporary).")
                 st.rerun()
 
+# ---------------- CO2 CAPTURE: sites/calculation/results on the prepared slab ----------------
+if is_capture:
+    _ensure_prepared_uptodate()
+    render_capture_workflow(
+        st.session_state.get("atoms_prepared"), model_profile=selected_model_profile.key, material_type=mtype,
+        stage_ready=int(st.session_state.get("surface_setup_stage", 0)) >= 5,
+        relax_mode=relax_mode,
+    )
+    st.stop()
+
 # ---------------- STEP 3: Site selection (Geometry / ML) ----------------
 st.markdown("## 3) Site selection")
 
@@ -2373,8 +2395,32 @@ else:
     else:
         st.caption("AdsorbML-lite screening uses geometry-generated seeds first, then ranks candidates with ML.")
 
+    atoms_for_sites_eff = atoms_for_sites_eff.copy() if atoms_for_sites_eff is not None else None
+    oxide_d2_target_symbols = None
+    if is_her and mtype == "oxide":
+        st.markdown("### D2 metal-H* candidates")
+        st.caption("D2 candidates follow the v1.1.0 interface-bridge and oxide-cation policy, regenerated after clean-slab relaxation.")
+        try:
+            from ocp_app.core.oxide_descriptor import _build_reactive_h_targets_oxide, _add_d2_h_seed_at_anchor
+            d2_preview_targets = _build_reactive_h_targets_oxide(atoms_for_sites_eff, max_per_kind=2)
+            st.dataframe(pd.DataFrame([{'label': t['site_label'], 'kind': t['site_kind'],
+                                       'support atoms': ','.join(map(str, t['surface_indices'])),
+                                       'metals': t.get('surface_metal_symbols', '')}
+                                      for t in d2_preview_targets]), use_container_width=True)
+            if d2_preview_targets:
+                d2_label = st.selectbox("D2 H* site to preview", [t['site_label'] for t in d2_preview_targets], key="d2_preview_site")
+                target = next(t for t in d2_preview_targets if t['site_label'] == d2_label)
+                d2_preview = _add_d2_h_seed_at_anchor(atoms_for_sites_eff, target["xy"], target["initial_xyz"], height=1.05)
+                show_atoms_3d(d2_preview, height=420, width=900, tag="d2_metal_h_seed")
+                st.download_button("Download D2 H* preview CIF", atoms_to_cif_bytes(d2_preview),
+                                   file_name=f"{d2_label}_H.cif", mime="chemical/x-cif", key="d2_preview_download")
+            else:
+                st.warning("No exposed metal-H* candidates for the selected elements.")
+        except Exception as exc:
+            st.error(f"D2 candidate generation failed: {exc}")
+
     if not ml_enabled:
-        st.markdown("### Geometry representative sites")
+        st.markdown("### D1 O-H protonation sites" if (is_her and mtype == "oxide") else "### Geometry representative sites")
         max_rep = st.slider("Max representative sites per kind", 1, 3, 2, key="max_sites_kind")
 
         try:
@@ -2402,7 +2448,9 @@ else:
             )
 
             if rep_sites:
-                st.markdown("#### 3D Preview (Geometry seeds)")
+                st.markdown("#### 3D Preview (D1 O-H protonation probe)" if (is_her and mtype == "oxide") else "#### 3D Preview (Geometry seeds)")
+                if is_her and mtype == "oxide":
+                    st.caption("This panel shows O-H protonation on exposed support oxygen. Use the D2 panel above to inspect metal-H* adsorption.")
                 if is_her:
                     preview_ads_options = ["H*"]
                 elif is_oxygen:
@@ -2419,7 +2467,7 @@ else:
                         slabs_ads = generate_slab_ads_series(atoms_for_sites_eff, rep_sites, symbol="H", dz=0.0, mode="default")
                     else:
                         rep_sites = _project_oxide_her_sites_to_otop(atoms_for_sites_eff, rep_sites, dz=1.0, extra_z=0.0)
-                        slabs_ads = generate_slab_ads_series(atoms_for_sites_eff, rep_sites, symbol="H", dz=0.0, mode="default")
+                        slabs_ads = [add_oxide_her_h_seed(atoms_for_sites_eff, s) for s in rep_sites]
                     export_ads_label = "H"
                 else:
                     export_ads_label = preview_ads.replace("*", "")
@@ -2775,6 +2823,7 @@ else:
     oxide_descriptor_mode = "Full 2-stage profile (recommended)"
     oxide_descriptor_max_reactive_per_kind = 2
     oxide_descriptor_pair_limit = 6
+    oxide_d2_relaxation_scope = "partial"
     if is_her and (mtype == "oxide"):
         st.markdown("### Oxide HER descriptor mode")
         oxide_descriptor_mode = st.selectbox(
@@ -2807,19 +2856,14 @@ else:
             )
         st.caption("D3 / H₂ pairing proxy is disabled in the current app build. The code skeleton is retained only as commented legacy logic.")
 
-        # Oxide HER descriptor relaxation is intentionally not user-selectable.
+        # D1 is constrained; D2 has its own substrate-relaxation selection.
         # A single UI-level relaxation control cannot describe both descriptor stages:
         #   D1 = constrained/rigid O-site OH descriptor handling
         #   D2_Hreact = partial metal-cation-centered H* relaxation
         # Metal HER behavior is handled by the metal branch and is not changed here.
         her_relaxation_scope = "rigid"
         her_n_fix_layers = 2
-        st.caption(
-            "Oxide HER descriptor relaxation policy is fixed internally: "
-            "D1 uses constrained/rigid O-site OH handling; "
-            "D2_Hreact uses partial metal-cation-centered H* relaxation. "
-            "The metal HER workflow is unchanged."
-        )
+        st.caption("D1 is constrained/rigid; D2 uses v1.1.0 partial relaxation with bottom two z levels fixed.")
 
     with st.expander("Advanced electrochemical correction", expanded=False):
         colU, colpH = st.columns(2)
@@ -3030,6 +3074,7 @@ else:
                 if mtype == "metal":
                     csv_path, meta = run_metal_che(
                         str(slab_path),
+                        model_profile=selected_model_profile.key,
                         sites=manual_sites,
                         relax_mode=relax_mode,
                         user_ads_sites=final_user_sites if final_user_sites else None,
@@ -3044,6 +3089,7 @@ else:
                 else:
                     csv_path, meta = run_oxide_che(
                         str(slab_path),
+                        model_profile=selected_model_profile.key,
                         sites=manual_sites,
                         relax_mode=relax_mode,
                         user_ads_sites=final_user_sites if final_user_sites else None,
@@ -3067,6 +3113,7 @@ else:
                     if mtype == "metal":
                         csv_path, meta = run_metal_oer_che(
                             str(slab_path),
+                            model_profile=selected_model_profile.key,
                             sites=manual_sites,
                             relax_mode=relax_mode,
                             user_ads_sites=final_user_sites if final_user_sites else None,
@@ -3093,6 +3140,7 @@ else:
                         _oer_sites_for_detector = tuple(f"oer_cation_{i}" for i in range(max(1, int(_oer_site_cap))))
                         csv_path, meta = run_oxide_oer_che(
                             str(slab_path),
+                            model_profile=selected_model_profile.key,
                             sites=_oer_sites_for_detector,
                             relax_mode=relax_mode,
                             user_ads_sites=final_user_sites if final_user_sites else None,
@@ -3111,6 +3159,7 @@ else:
                 if mtype == "metal":
                     csv_path, meta = run_metal_voc_proxy(
                         str(slab_path),
+                        model_profile=selected_model_profile.key,
                         sites=manual_sites,
                         relax_mode=relax_mode,
                         user_ads_sites=final_user_sites if final_user_sites else None,
@@ -3122,6 +3171,7 @@ else:
                 else:
                     csv_path, meta = run_oxide_voc_proxy(
                         str(slab_path),
+                        model_profile=selected_model_profile.key,
                         sites=manual_sites,
                         relax_mode=relax_mode,
                         user_ads_sites=final_user_sites if final_user_sites else None,
@@ -3142,6 +3192,7 @@ else:
                 if mtype == "metal":
                     csv_path, meta = run_metal_co2rr_che(
                         str(slab_path),
+                        model_profile=selected_model_profile.key,
                         sites=manual_sites,
                         relax_mode=relax_mode,
                         user_ads_sites=final_user_sites if final_user_sites else None,
@@ -3151,6 +3202,7 @@ else:
                 else:
                     csv_path, meta = run_oxide_co2rr_che(
                         str(slab_path),
+                        model_profile=selected_model_profile.key,
                         sites=manual_sites,
                         relax_mode=relax_mode,
                         user_ads_sites=final_user_sites if final_user_sites else None,
@@ -3168,6 +3220,7 @@ else:
                         if mtype == "metal":
                             co2rr_air_oxygen_csv, co2rr_air_oxygen_meta = run_metal_oer_che(
                                 str(slab_path),
+                                model_profile=selected_model_profile.key,
                                 out_root=_oxygen_out_root,
                                 sites=manual_sites,
                                 relax_mode=relax_mode,
@@ -3181,6 +3234,7 @@ else:
                             _air_oer_sites = tuple(f"co2rr_air_oer_cation_{i}" for i in range(max(1, int(_air_site_cap))))
                             co2rr_air_oxygen_csv, co2rr_air_oxygen_meta = run_oxide_oer_che(
                                 str(slab_path),
+                                model_profile=selected_model_profile.key,
                                 out_root=_oxygen_out_root,
                                 sites=_air_oer_sites,
                                 relax_mode=relax_mode,
@@ -3395,6 +3449,7 @@ if last_run is not None:
     df_unrel = last_run.get("df_unrel")
     df_diag = last_run.get("df_diag") if bool(last_run.get("is_voc")) else pd.DataFrame()
     meta = last_run.get("meta") or {}
+    render_result_model(meta)
     mode_label = last_run.get("mode_label", "HER" if last_run.get("is_her") else ("VOC" if last_run.get("is_voc") else "CO2RR"))
     U_disp = float(last_run.get("U_input", 0.0))
     pH_disp = float(last_run.get("pH_input", 0.0))
@@ -3538,10 +3593,7 @@ if last_run is not None:
 
         # OER oxygen-intermediate summary, if produced by CHE_mode.
         try:
-            _csvp = Path(str(last_run.get("csv_path", "")))
-            _summary_path = _csvp.parent / "results_oer_competition_summary.csv"
-            if not _summary_path.is_file():
-                _summary_path = None
+            _summary_path = current_oer_summary_path(meta)
             if _summary_path is not None:
                 st.markdown("### OER step summary")
                 _sumdf = pd.read_csv(_summary_path)

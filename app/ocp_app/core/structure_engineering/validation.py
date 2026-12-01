@@ -4,6 +4,7 @@ from typing import Dict, Iterable, List
 
 import numpy as np
 from ase import Atoms
+from ase.neighborlist import neighbor_list
 
 from ocp_app.core.structure_check import _radius, validate_structure
 
@@ -15,6 +16,12 @@ def _minimum_pair_ratio(atoms: Atoms) -> tuple[float, float, tuple[int, int] | N
     best_ratio = float("inf")
     best_d = float("inf")
     best_pair = None
+    ii, jj, dd = neighbor_list('ijd', atoms, 4.2, self_interaction=False)
+    if len(dd):
+        ratios = np.asarray([d / max(_radius(symbols[i]) + _radius(symbols[j]), 1e-8)
+                             for i, j, d in zip(ii, jj, dd)])
+        k = int(np.argmin(ratios))
+        return float(ratios[k]), float(dd[k]), (int(ii[k]), int(jj[k]))
     for i in range(len(atoms)):
         for j in range(i + 1, len(atoms)):
             try:
@@ -38,9 +45,22 @@ def validate_engineered_structure(
     modified_indices: Iterable[int] = (),
     effective_fraction: float | None = None,
     min_vacuum: float = 8.0,
+    allow_surface_incorporation: bool = False,
 ) -> Dict[str, object]:
     errors: List[str] = []
     warnings: List[str] = []
+    if atoms is None or len(atoms) == 0:
+        return {'status': 'reject', 'errors': ['empty_structure'], 'warnings': [],
+                'minimum_distance_A': None, 'minimum_distance_ratio': None,
+                'minimum_pair_indices': None, 'structure_report': {}}
+    if not np.isfinite(atoms.positions).all() or not np.isfinite(atoms.cell).all():
+        return {'status': 'reject', 'errors': ['nonfinite_geometry'], 'warnings': [],
+                'minimum_distance_A': None, 'minimum_distance_ratio': None,
+                'minimum_pair_indices': None, 'structure_report': {}}
+    if not np.allclose(atoms.cell, parent_atoms.cell, atol=1e-8):
+        errors.append('parent_cell_changed')
+    if not np.array_equal(atoms.pbc, parent_atoms.pbc):
+        errors.append('parent_pbc_changed')
 
     try:
         report = validate_structure(atoms, target_area=70.0, min_vacuum=float(min_vacuum))
@@ -92,12 +112,19 @@ def validate_engineered_structure(
             ad_idx = max(int(i) for i in modified_indices)
             ad_z = float(atoms.positions[ad_idx, 2])
             if ad_z <= parent_top:
-                errors.append("adatom_not_above_parent_surface")
+                if allow_surface_incorporation:
+                    warnings.append('relaxed_adatom_in_surface_requires_review')
+                else:
+                    errors.append("adatom_not_above_parent_surface")
         except Exception:
             warnings.append("adatom_height_check_unavailable")
 
     for issue in report_dict.get("issues", []) or []:
         issue_s = str(issue)
+        # A single isolated dopant has no same-element bond to stretch.
+        symbols = atoms.get_chemical_symbols()
+        if any(symbols.count(s) == 1 and f'long {s}-{s} distance' in issue_s for s in set(symbols)):
+            continue
         if "very small" in issue_s.lower():
             errors.append(issue_s)
         else:

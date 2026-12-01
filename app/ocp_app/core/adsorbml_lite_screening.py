@@ -27,7 +27,7 @@ from .ads_sites import (
     detect_oxide_oer_cation_sites,
     detect_metal_111_sites,
     detect_oxide_surface_sites,
-    ANION_SYMBOLS,
+    ANION_SYMBOLS, CATION_EXCLUDED_SYMBOLS,
 )
 
 ReactionMode = Literal["HER", "CO2RR", "OER"]
@@ -388,7 +388,7 @@ def relax_slab_chgnet(
     if str(surfactant_class) == "cationic":
         relax_idx = [i for i in top_idx if syms[i] in ANION_SYMBOLS]
     elif str(surfactant_class) == "anionic":
-        relax_idx = [i for i in top_idx if syms[i] not in ANION_SYMBOLS]
+        relax_idx = [i for i in top_idx if syms[i] not in CATION_EXCLUDED_SYMBOLS]
     elif str(surfactant_class) == "nonionic":
         relax_idx = list(top_idx)
     else:

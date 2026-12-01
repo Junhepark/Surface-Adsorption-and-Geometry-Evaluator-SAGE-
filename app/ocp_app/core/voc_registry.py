@@ -29,6 +29,7 @@ VOC_TEMPLATE_FILES: Dict[str, str] = {
 
     # Oxidation: acetate/deep-oxidation route
     "CH3CO": "CH3CO_box.cif",
+    "CH3": "CH3_box.cif",
     "CH3COO": "CH3COO_box.cif",
     "CO": "CO_box.cif",
     "COOH": "COOH_box.cif",
@@ -71,6 +72,13 @@ VOC_ADSORBATES: Dict[str, VOCAdsorbateSpec] = {
         anchor_mode="carbonyl_c",
         role="oxidation_aldehyde_activation_proxy",
         warning="Oxidation-route acyl-like proxy; hydride/H-transfer and potential effects are not explicit.",
+    ),
+    "CH3": VOCAdsorbateSpec(
+        key="CH3",
+        label="Methyl fragment",
+        template="CH3_box.cif",
+        anchor_mode="c_atom",
+        role="oxidation_fragment_proxy",
     ),
     "CH3COO": VOCAdsorbateSpec(
         key="CH3COO",
@@ -169,6 +177,7 @@ OXIDE_VOC_SITE_ROUTING: Dict[str, List[str]] = {
     "OH": ["cation_top"],
     "O": ["cation_top"],
     "CH3CO": ["cation_top"],
+    "CH3": ["cation_top"],
     "CH3COO": ["cation_cation_bridge"],
     "CO": ["cation_top"],
     "COOH": ["cation_top"],
@@ -324,6 +333,15 @@ ACETALDEHYDE_BOTH_PATHWAY: dict = _merge_pathway_definitions(
 )
 
 
+# Each pair defines a starting anchor and its height in angstroms.
+ACETONE_FRAGMENT_SEEDS = {
+    "CH3CO*": (("carbonyl_c", 2.05), ("carbonyl_o", 2.05)),
+    "CH3*": (("c_atom", 2.05),),
+    "CO*": (("c_atom", 1.90),),
+}
+ACETONE_OXIDATION_STATES = list(ACETONE_FRAGMENT_SEEDS)
+
+
 VOC_PRESETS: Dict[str, dict] = {
     "acetaldehyde": {
         "label": "Acetaldehyde (CH₃CHO)",
@@ -366,7 +384,40 @@ VOC_PRESETS: Dict[str, dict] = {
             "SAGE-VOC reports ΔE_proxy and route/proximity descriptors. These are not definitive electrochemical ΔG values and do not explicitly resolve "
             "electrode potential, GPE/solvation, CTAC, or mass-transfer effects."
         ),
-    }
+    },
+    "acetone": {
+        "label": "Acetone (CH₃COCH₃)",
+        "formula": "CH3COCH3",
+        "target_adsorbate": "CH3COCH3",
+        "routes": {
+            "oxidation": {
+                "label": "Acetone oxidation fragments",
+                "description": (
+                    "Separate adsorption descriptors for proposed post-cleavage fragments. "
+                    "Compare each fragment across surfaces using the same model task."
+                ),
+                "states": ACETONE_OXIDATION_STATES,
+                "lane_labels": {0: "Post-cleavage fragment adsorption"},
+                "nodes": [
+                    {"id": state, "state": state, "label": label, "role": "fragment", "level": level, "lane": 0}
+                    for level, (state, label) in enumerate(zip(ACETONE_OXIDATION_STATES, ("CH₃CO*", "CH₃*", "CO*")))
+                ],
+                "edges": [],
+                "products": [],
+            },
+        },
+        "oxidation_states": ACETONE_OXIDATION_STATES,
+        "fragment_seeds": ACETONE_FRAGMENT_SEEDS,
+        "optional_states": [],
+        "default_route": "oxidation",
+        "default_states": ACETONE_OXIDATION_STATES,
+        "all_states": ACETONE_OXIDATION_STATES,
+        "interpretation": "Compare the binding of each individual fragment across matched catalyst surfaces.",
+        "warning": (
+            "Fragment reference energies: CH₃CO = acetaldehyde − ½ H₂, CH₃ = methane − ½ H₂, and CO = CO(g). "
+            "Molecular acetone adsorption and C–C cleavage barriers are outside this calculation."
+        ),
+    },
 }
 
 
