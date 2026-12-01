@@ -15,15 +15,13 @@ inspectable, and easier to operate.
 
 ## Latest release: SAGE v1.2.0
 
-This release brings the locally developed SAGE workflows into the public repository
-with an English interface, help text, result tables, and runtime messages.
+SAGE v1.2.0 adds a dedicated CO₂ capture mode and expands adsorption workflows
+across metal, oxide, and MOF systems.
 
 - **CO₂ capture:** compare CO₂ binding across dry, hydrated, and OH-containing
   metal/oxide interfaces, including competing states and regeneration endpoints.
 - **MOF adsorption:** prepare layered surfaces or periodic pores, select representative
   sites, and compare neutral CO₂/H₂O adsorption and coadsorption using UMA/ODAC.
-- **SAGE AI:** turn a research request into structure retrieval, a reviewed execution
-  plan, and sequential preparation/calculation jobs using local Ollama or optional OpenAI.
 - **Surface preparation:** explicit orientation checks, local substitution/adatom
   geometry, and adsorption-site previews.
 - **Model consistency:** shared UMA routing and calculator-specific reference caches;
@@ -40,9 +38,6 @@ Materials Project version constraints are preserved.
 ```bash
 python -m pip install -r requirements.txt
 streamlit run app/Home.py
-# Optional guided workflow:
-python -m pip install -e '.[llm]'
-streamlit run app/SAGE_AI.py
 # Standalone prepared-slab capture workflow:
 streamlit run app/SAGE_capture.py
 ```
