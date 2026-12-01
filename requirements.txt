@@ -1,3 +1,4 @@
+# Python 3.11–3.14; matches the current UMA runtime.
 # Preserve the tested slab-generation and MP dependency set.
 -c sage_geometry_constraints.txt
 
@@ -5,6 +6,9 @@
 streamlit>=1.28
 numpy>=1.24
 pandas>=1.5
+pydantic>=2.0
+matplotlib>=3.5
+plotly>=5.0
 torch>=2.0
 
 # Atomistic simulation
@@ -13,7 +17,7 @@ pymatgen>=2023.0
 
 # ML potentials
 chgnet>=0.3
-fairchem-core>=2.0
+fairchem-core==2.23.0
 
 # Structure visualization
 py3Dmol>=2.0

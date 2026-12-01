@@ -65,19 +65,19 @@ def _recenter_slab_z_into_cell(atoms, margin: float = 1.0):
         shift = (0.5 * Lz) - zc
         pos = a.get_positions()
         pos[:, 2] += shift
-        a.set_positions(pos)
+        a.set_positions(pos, apply_constraint=False)
 
         # Enforce a margin to avoid any atoms slightly crossing boundaries after jiggle/relax.
         z = a.get_positions()[:, 2]
         if float(np.min(z)) < float(margin):
             pos = a.get_positions()
             pos[:, 2] += (float(margin) - float(np.min(z)))
-            a.set_positions(pos)
+            a.set_positions(pos, apply_constraint=False)
         z = a.get_positions()[:, 2]
         if float(np.max(z)) > (Lz - float(margin)):
             pos = a.get_positions()
             pos[:, 2] -= (float(np.max(z)) - (Lz - float(margin)))
-            a.set_positions(pos)
+            a.set_positions(pos, apply_constraint=False)
     except Exception:
         return a
     return a

@@ -5,6 +5,7 @@ from typing import Dict
 import numpy as np
 from ase import Atoms
 from ase.data import atomic_numbers, covalent_radii
+from ase.constraints import FixAtoms
 
 from ocp_app.core.structure_check import COVALENT_RADII
 
@@ -88,6 +89,9 @@ def metallic_radius_guided_substitution_initialization(
     analysis = analyze_parent_slab(atoms)
     first_shell = set(int(i) for i in analysis.get("neighbor_map", {}).get(idx, ()))
     protected = _protected_bottom_indices(analysis, int(protect_bottom_layers))
+    for constraint in atoms.constraints:
+        if isinstance(constraint, FixAtoms):
+            protected.update(int(i) for i in constraint.get_indices())
 
     distances = {
         int(j): _pair_distance(atoms, idx, int(j))
@@ -154,10 +158,7 @@ def metallic_radius_guided_substitution_initialization(
         })
 
     child.positions[idx] = dopant_position
-    try:
-        child.wrap()
-    except Exception:
-        pass
+    # Keep parent coordinates and their fixed-layer reference frame intact.
 
     first_records = [r for r in records if r["shell"] == "first"]
     before = [float(r["distance_before_A"]) for r in first_records]

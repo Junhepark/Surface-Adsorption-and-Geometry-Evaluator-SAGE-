@@ -6,6 +6,8 @@ from typing import List, Literal, Tuple, Dict
 
 import numpy as np
 from ase import Atoms, Atom
+from ase.geometry import find_mic
+from ase.neighborlist import neighbor_list
 
 # Site types: ontop / bridge / hollow (legacy aliases fcc / hcp kept for compatibility)
 AdsKind = Literal["ontop", "bridge", "hollow", "fcc", "hcp", "cation", "oer_cation", "anion_ontop"]
@@ -20,6 +22,8 @@ class AdsSite:
 
 # Elements treated as anions on oxide surfaces
 ANION_SYMBOLS = {"O", "N", "F", "Cl", "S", "Br", "I"}
+# H is neither a metal target nor an automatic anion assignment.
+CATION_EXCLUDED_SYMBOLS = ANION_SYMBOLS | {"H"}
 
 
 def _is_oxide_like(atoms: Atoms) -> bool:
@@ -29,7 +33,7 @@ def _is_oxide_like(atoms: Atoms) -> bool:
     """
     symbols = atoms.get_chemical_symbols()
     has_anion = any(s in ANION_SYMBOLS for s in symbols)
-    has_cation = any(s not in ANION_SYMBOLS for s in symbols)
+    has_cation = any(s not in CATION_EXCLUDED_SYMBOLS for s in symbols)
     return has_anion and has_cation
 
 
@@ -473,7 +477,7 @@ def detect_oxide_surface_sites(
         raise ValueError("Empty Atoms object in detect_oxide_surface_sites.")
 
     # Extract cation (non-anion) atoms only
-    metal_mask = np.array([s not in ANION_SYMBOLS for s in symbols])
+    metal_mask = np.array([s not in CATION_EXCLUDED_SYMBOLS for s in symbols])
     metal_idx = np.where(metal_mask)[0]
     if len(metal_idx) == 0:
         raise ValueError(
@@ -883,7 +887,7 @@ def snap_sites_to_unique_top_anions(
 
 def _top_layer_cation_indices_z(atoms: Atoms, z_tol: float = 0.8) -> np.ndarray:
     """
-    Return indices of cation-like atoms (not in ANION_SYMBOLS) belonging
+    Return indices of cation-like atoms (not in CATION_EXCLUDED_SYMBOLS) belonging
     to the topmost layer by z-coordinate.
     """
     pos = atoms.positions
@@ -891,7 +895,7 @@ def _top_layer_cation_indices_z(atoms: Atoms, z_tol: float = 0.8) -> np.ndarray:
         return np.array([], dtype=int)
 
     symbols = atoms.get_chemical_symbols()
-    cation_mask = np.array([s not in ANION_SYMBOLS for s in symbols])
+    cation_mask = np.array([s not in CATION_EXCLUDED_SYMBOLS for s in symbols])
     cat_idx = np.where(cation_mask)[0]
     if len(cat_idx) == 0:
         return np.array([], dtype=int)
@@ -922,16 +926,16 @@ def _oxide_oer_open_direction_from_cation(
         ci = int(cation_index)
         if ci < 0 or ci >= len(pos):
             return np.array([0.0, 0.0, 1.0], dtype=float)
-        cpos = pos[ci]
         vec = np.array([0.0, 0.0, float(upward_bias)], dtype=float)
-        for j, sj in enumerate(sym):
-            if sj not in ANION_SYMBOLS:
+        ii, jj, displacements = neighbor_list("ijD", atoms, float(neighbor_cutoff))
+        for i, j, displacement in zip(ii, jj, displacements):
+            if i != ci or sym[j] not in ANION_SYMBOLS:
                 continue
-            r = cpos - pos[j]
+            r = -displacement
             d = float(np.linalg.norm(r))
             if not np.isfinite(d) or d < 1e-8 or d > float(neighbor_cutoff):
                 continue
-            z_weight = 1.0 + max(0.0, 1.2 - abs(float(pos[j, 2]) - float(cpos[2])))
+            z_weight = 1.0 + max(0.0, 1.2 - abs(float(r[2])))
             vec += (r / d) * (z_weight / max(d, 0.8))
         if vec[2] < 0.25:
             vec[2] = 0.25
@@ -968,7 +972,7 @@ def detect_oxide_oer_cation_sites(
     sym = atoms.get_chemical_symbols()
     z_top = float(np.max(pos[:, 2]))
 
-    cation_idx = [i for i, el in enumerate(sym) if el not in ANION_SYMBOLS]
+    cation_idx = [i for i, el in enumerate(sym) if el not in CATION_EXCLUDED_SYMBOLS]
     if not cation_idx:
         return []
 
@@ -990,8 +994,8 @@ def detect_oxide_oer_cation_sites(
     def _o_coord(i: int) -> int:
         if not anion_idx:
             return 0
-        d = np.linalg.norm(pos[np.asarray(anion_idx, dtype=int)] - pos[int(i)][None, :], axis=1)
-        return int(np.sum(d <= float(o_coord_cutoff)))
+        ii, jj = neighbor_list("ij", atoms, float(o_coord_cutoff))
+        return sum(int(a == int(i) and sym[b] in ANION_SYMBOLS) for a, b in zip(ii, jj))
 
     def _oer_site_score(i: int) -> tuple:
         # Prefer exposed, low-coordination cations with an open O-anchor cone.
@@ -1003,7 +1007,7 @@ def detect_oxide_oer_cation_sites(
         probe = pos[int(i)] + direction * 1.95
         anion_idx2 = [j for j, el in enumerate(sym) if el in ANION_SYMBOLS]
         if anion_idx2:
-            d_probe = np.linalg.norm(pos[np.asarray(anion_idx2, dtype=int)] - probe[None, :], axis=1)
+            _, d_probe = find_mic(pos[np.asarray(anion_idx2, dtype=int)] - probe[None, :], atoms.cell, pbc=atoms.pbc)
             min_oo = float(np.min(d_probe))
         else:
             min_oo = float('inf')
@@ -1068,7 +1072,7 @@ def oxide_oer_slab_suitability(
     sym = atoms.get_chemical_symbols()
     z_top = float(np.max(pos[:, 2]))
     top_idx = [i for i in range(len(atoms)) if (z_top - float(pos[i, 2])) <= float(top_window)]
-    top_cat = [i for i in top_idx if sym[i] not in ANION_SYMBOLS]
+    top_cat = [i for i in top_idx if sym[i] not in CATION_EXCLUDED_SYMBOLS]
     top_an = [i for i in top_idx if sym[i] in ANION_SYMBOLS]
     top_o = [i for i in top_an if sym[i] == "O"]
     cand_sites = detect_oxide_oer_cation_sites(atoms, z_window_from_top=float(cation_window_from_top))
@@ -1212,7 +1216,7 @@ def oxide_surface_seed_position(
         idx = None
         try:
             sidx = tuple(int(i) for i in (getattr(site, 'surface_indices', ()) or ()))
-            if sidx and sym[int(sidx[0])] not in ANION_SYMBOLS:
+            if sidx and sym[int(sidx[0])] not in CATION_EXCLUDED_SYMBOLS:
                 idx = int(sidx[0])
         except Exception:
             idx = None

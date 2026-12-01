@@ -7,20 +7,22 @@ import numpy as np
 import torch
 from ase import Atoms
 from ase.build import add_adsorbate
-from ase.constraints import FixAtoms, FixCartesian, Hookean
+from ase.constraints import FixAtoms, FixCartesian, FixedLine, Hookean
 from ase.optimize import BFGS
 from ase.geometry import find_mic
 
-from fairchem.core import pretrained_mlip, FAIRChemCalculator
+from ocp_app.core.uma_runtime import DEFAULT_MODEL_NAME, DEFAULT_TASK_NAME, scoped_calculator
 
 # ---------------- Config / UMA init ----------------
-MODEL_NAME = "uma-s-1p1"   # or "uma-m-1p1"
+MODEL_NAME = DEFAULT_MODEL_NAME
+TASK_NAME = DEFAULT_TASK_NAME
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 np.random.seed(0)
 torch.manual_seed(0)
 
-_predictor = pretrained_mlip.get_predict_unit(MODEL_NAME, device=DEVICE)
-calc = FAIRChemCalculator(_predictor, task_name="oc20")
+# The reaction entrypoint selects a run-scoped model. Importing this module
+# does not download weights or initialize a single model for all reactions.
+calc = scoped_calculator
 
 # ---- Thermochemistry (298 K) ----
 ZPE_CORR = 0.04
@@ -335,6 +337,8 @@ def _relaxation_meta(at, *, relaxation_scope: str, n_fix_layers: int, elapsed_s:
         "converged": converged,
         "elapsed_s": float(elapsed_s),
         "error": "" if error is None else str(error),
+        "max_force_eV_A": float(np.linalg.norm(at.get_forces(), axis=1).max()) if len(at) else 0.0,
+        "fixed_indices": np.flatnonzero(fully_fixed).tolist(),
     }
 
 
@@ -346,11 +350,9 @@ def _run_bfgs_with_meta(at, *, fmax: float, steps: int):
     err = None
     conv = None
     try:
-        dyn.run(fmax=float(fmax), steps=int(steps))
-        try:
-            conv = bool(dyn.converged())
-        except Exception:
-            conv = None
+        # ASE versions differ in the signature of dyn.converged(). run() has
+        # a stable boolean return contract.
+        conv = bool(dyn.run(fmax=float(fmax), steps=int(steps)))
     except Exception as e:
         err = str(e)
     elapsed = float(time.perf_counter() - t0)
@@ -476,7 +478,7 @@ def _site_energy_two_stage_metal_legacy(at_relaxed, xy, h0s=H0S, z_steps=None, f
     return best["atoms"], best["E"], best["disp_xy"]
 
 
-def relax_zonly(atoms, steps=None, fmax=0.05, return_meta: bool = False):
+def relax_zonly(atoms, steps=None, fmax=0.05, return_meta: bool = False, direction=None):
     """
     Relax H in z-direction only while fixing all slab atoms.
     If steps is None or 0, evaluate energy without geometry change.
@@ -489,7 +491,10 @@ def relax_zonly(atoms, steps=None, fmax=0.05, return_meta: bool = False):
         cons.append(FixAtoms(mask=mask_non_h))
     for i, atom in enumerate(a):
         if atom.symbol == "H":
-            cons.append(FixCartesian(i, [True, True, False]))
+            if direction is None:
+                cons.append(FixCartesian(i, [True, True, False]))
+            else:
+                cons.append(FixedLine(i, np.asarray(direction, dtype=float)))
     a.set_constraint(cons)
     nsteps = 0 if steps is None else int(steps)
     n_done, conv, elapsed, err = _run_bfgs_with_meta(a, fmax=float(fmax), steps=nsteps)
@@ -780,7 +785,7 @@ def factor_near_square(k: int):
 
 
 __all__ = [
-    "MODEL_NAME", "DEVICE", "ZPE_CORR", "TDS_CORR", "NET_CORR",
+    "MODEL_NAME", "TASK_NAME", "DEVICE", "ZPE_CORR", "TDS_CORR", "NET_CORR",
     "H0S", "MIGRATE_THR", "VAC_WARN_MIN", "UNUSUAL_DDELTA",
     "calc",
     "ensure_pbc3", "layer_indices", "first_layer_min_distance",

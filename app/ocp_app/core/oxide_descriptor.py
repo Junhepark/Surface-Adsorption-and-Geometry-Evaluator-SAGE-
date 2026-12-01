@@ -7,12 +7,14 @@ import re
 
 import numpy as np
 import pandas as pd
+import json
+from ocp_app.core.postprocess import convergence_mask
 from ase import Atoms
 from ase.geometry import find_mic
 from ase.io import write
 
 from ocp_app.core.ads_sites import (
-    ANION_SYMBOLS,
+    ANION_SYMBOLS, CATION_EXCLUDED_SYMBOLS,
     detect_oxide_surface_sites,
     select_representative_sites,
 )
@@ -32,6 +34,9 @@ from ocp_app.core.anchors.common import (
 from ocp_app.core.anchors.local_zpe import compute_local_h_thermo_correction
 from ocp_app.core.anchors.oxide_interface_her import (
     generate_interface_metal_bridge_targets,
+    generate_interface_metal_targets,
+    add_interface_h_seed,
+    h_surface_geometry_qc,
     classify_final_h_metal_environment,
     summarize_d2_bridge_distribution,
     bridge_distribution_summary_for_global_row,
@@ -245,7 +250,7 @@ def _classify_h_binding_state(atoms, h_index: int = -1) -> tuple[str, dict[str, 
     dist = float(near.get('distance', float('nan')))
     if sym in ANION_SYMBOLS and np.isfinite(dist) and dist <= 1.40:
         cls = 'o_bound'
-    elif sym not in ANION_SYMBOLS and sym != 'unknown' and np.isfinite(dist) and dist <= 2.40:
+    elif sym not in CATION_EXCLUDED_SYMBOLS and sym != 'unknown' and np.isfinite(dist) and dist <= 2.40:
         cls = 'metal_adjacent'
     elif np.isfinite(dist):
         cls = 'other'
@@ -259,7 +264,7 @@ def _classify_h_binding_state(atoms, h_index: int = -1) -> tuple[str, dict[str, 
 
 def _metal_indices(atoms) -> np.ndarray:
     syms = np.asarray(atoms.get_chemical_symbols(), dtype=object)
-    return np.asarray([i for i, s in enumerate(syms) if str(s).upper() != 'H' and str(s) not in ANION_SYMBOLS], dtype=int)
+    return np.asarray([i for i, s in enumerate(syms) if str(s).upper() != 'H' and str(s) not in CATION_EXCLUDED_SYMBOLS], dtype=int)
 
 
 def _nearest_metal_neighbors(atoms, anchor_index: int, max_neighbors: int = 2) -> list[dict[str, object]]:
@@ -532,7 +537,7 @@ def _build_reactive_h_targets_oxide(slab_u_rel, max_per_kind: int = 2) -> list[d
 
     def _anchor_xyz_for_site(site) -> np.ndarray:
         surf_idx = tuple(int(j) for j in (getattr(site, 'surface_indices', ()) or ()))
-        metal_idx = [int(j) for j in surf_idx if 0 <= int(j) < len(syms) and str(syms[int(j)]) not in ANION_SYMBOLS]
+        metal_idx = [int(j) for j in surf_idx if 0 <= int(j) < len(syms) and str(syms[int(j)]) not in CATION_EXCLUDED_SYMBOLS]
         if metal_idx:
             return np.mean(pos_all[np.asarray(metal_idx, dtype=int), :3], axis=0)
         p = np.asarray(getattr(site, 'position', [np.nan, np.nan, np.nan]), dtype=float).reshape(-1)
@@ -575,7 +580,7 @@ def _build_reactive_h_targets_oxide(slab_u_rel, max_per_kind: int = 2) -> list[d
         if key in seen:
             continue
         seen.add(key)
-        metal_symbols = [str(syms[int(j)]) for j in surf_idx if 0 <= int(j) < len(syms) and str(syms[int(j)]) not in ANION_SYMBOLS]
+        metal_symbols = [str(syms[int(j)]) for j in surf_idx if 0 <= int(j) < len(syms) and str(syms[int(j)]) not in CATION_EXCLUDED_SYMBOLS]
         targets.append({
             'site_label': f"D2_{d2_kind}_{i}",
             'site_kind': d2_kind,

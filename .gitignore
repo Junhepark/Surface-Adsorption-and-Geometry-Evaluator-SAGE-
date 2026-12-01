@@ -3,3 +3,12 @@ __pycache__/
 .ipynb_checkpoints/
 .pytest_cache/
 .DS_Store
+
+# Local credentials and generated runs
+.env
+.env.*
+!.env.example
+sage_ai_data*/
+runs_capture*/
+runs_capture_evaluation/
+*.traj

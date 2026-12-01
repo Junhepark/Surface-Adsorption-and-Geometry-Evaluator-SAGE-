@@ -12,6 +12,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
+from ocp_app.core.postprocess import convergence_mask
 
 from ocp_app.core.co2rr_registry import (
     CO2RR_PRODUCTS,
@@ -65,6 +66,7 @@ def _energy_info(df: pd.DataFrame) -> tuple[str | None, str, bool]:
 
 def _valid_mask(df: pd.DataFrame, *, strict_site: bool = False) -> pd.Series:
     mask = pd.Series(True, index=df.index, dtype=bool)
+    mask &= convergence_mask(df, 'ads_relax_converged', 'ads_relax_error')
     if "reliability" in df.columns:
         mask &= df["reliability"].astype(str).str.lower().eq("reliable")
     if "qa" in df.columns:

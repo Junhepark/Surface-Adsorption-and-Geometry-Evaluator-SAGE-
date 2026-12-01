@@ -33,10 +33,18 @@ from ocp_app.core.anchors.CHE_mode import (
     run_oxide_oer_che,    # OER competition support
 )
 from ocp_app.core.anchors.voc_mode import (
+    build_acetone_fragment_seed,
+    find_acetone_oxide_sites,
     run_metal_voc_proxy,
     run_oxide_voc_proxy,
 )
 from ocp_app.core.voc_registry import VOC_PRESETS, get_voc_preset
+from ocp_app.ui.capture_view import render_capture_workflow
+from ocp_app.ui.capture_evaluation_view import render_capture_evaluation, render_mof_preparation, mof_prepared_atoms
+from ocp_app.ui.model_view import render_model_selection, render_result_model
+from ocp_app.core.uma_runtime import model_identity_matches_profile
+from ocp_app.core.result_files import current_oer_summary_path
+from ocp_app.core.structure_input import upload_signature, write_calculation_input
 from ocp_app.core.co2rr_registry import (
     CO2RR_PATHWAY_ORDER,
     CO2RR_WARNING,
@@ -87,6 +95,7 @@ from ocp_app.core.conditioning import (
     _suggest_conditioning_params,
     _get_conditioned_slab,
 )
+from ocp_app.core.anchors.oxide_interface_her import generate_interface_metal_targets, add_interface_h_seed, H_SEED_POLICY
 from ocp_app.core.anchors.oxide_her import (
     _oxide_o_based_ads_position_compat,
     _pbc_min_image_xy_distance_sq,
@@ -94,6 +103,7 @@ from ocp_app.core.anchors.oxide_her import (
     _generate_oxide_her_oanchor_sites,
     _project_single_oxide_her_site_to_otop,
     _project_oxide_her_sites_to_otop,
+    add_oxide_her_h_seed,
 )
 from ocp_app.core.structure_ops import (
     atoms_to_cif_string,
@@ -196,7 +206,9 @@ from ocp_app.core.structure_engineering import (
     oxidation_state_options,
     suggested_substitution_oxidation_states,
     substitution_geometry_diagnostics,
+    relax_candidate_with_model,
 )
+from ocp_app.core.structure_engineering.focus import select_engineered_representatives
 from ocp_app.ui.structure_picker import (
     eligible_atom_indices,
     render_adatom_site_picker,
@@ -247,7 +259,7 @@ except Exception as e:
 
 # ---------------- App config ----------------
 st.set_page_config(page_title="OCP App (HAPLAB)", layout="wide")
-st.title("Surface Adsorption and Geometry Evaluator(SAGE) — HER / CO₂RR / OER (HAPLAB v1.0)")
+st.title("Surface Adsorption and Geometry Evaluator (SAGE)")
 
 # Surface Adsorption and Geometry Evaluator(SAGE) — HER / CO₂RR / OER / VOCs (HAPLAB v1.2-voc-alpha
 
@@ -1279,12 +1291,22 @@ with st.sidebar:
     st.header("Global settings")
 
 
-    mode = st.radio("Material type", ["Metal (CHE)", "Oxide (CHE)"], horizontal=False)
-    mtype = "metal" if "Metal" in mode else "oxide"
+    mode = st.radio("Material type", ["Metal (CHE)", "Oxide (CHE)", "MOF"], horizontal=False,
+                    format_func=lambda x: {'Metal (CHE)':'Metal','Oxide (CHE)':'Metal oxide','MOF':'MOF'}[x])
+    mtype = {"Metal (CHE)":"metal", "Oxide (CHE)":"oxide", "MOF":"mof"}[mode]
+    if st.session_state.get('_evaluation_material') != mtype:
+        for _key in ['capture_last_run','unified_capture_bundle','unified_capture_report','last_run']:
+            st.session_state.pop(_key,None)
+        st.session_state['surface_setup_stage'] = 0
+        st.session_state['_evaluation_material'] = mtype
+        _reset_prepared_from_working()
 
+    reaction_options = (["CO₂ capture"] if mtype == "mof" else
+        ["HER (ΔG_H)", "CO₂RR (ΔE descriptor)", "OER competition (OOH/O/OH)", "VOCs (ΔE_proxy)", "CO₂ capture"])
     reaction_mode = st.radio(
         "Reaction mode",
-        ["HER (ΔG_H)", "CO₂RR (ΔE descriptor)", "OER competition (OOH/O/OH)", "VOCs (ΔE_proxy)"],
+        reaction_options,
+        index=0,
         horizontal=False,
         help=(
             "HER: H* adsorption free energy | CO₂RR: CO/formate/methanol/methane C1 intermediate presets | "
@@ -1295,14 +1317,28 @@ with st.sidebar:
     is_her = reaction_mode.startswith("HER")
     is_oer = reaction_mode.startswith("OER")
     is_voc = reaction_mode.startswith("VOCs")
+    is_capture = reaction_mode.startswith("CO₂ capture")
     is_oxygen = is_oer
+    _model_reaction = "HER" if is_her else "OER" if is_oer else "VOC" if is_voc else "CAPTURE" if is_capture else "CO2RR"
+    selected_model_profile = render_model_selection(_model_reaction, mtype)
 
-    relax_mode = st.selectbox(
-        "Relaxation level (OCP)",
-        ["Fast", "Normal", "Tight"],
-        index=1,
-        help="Fast: 300 steps, Normal: 600 steps, Tight: 900 steps (Applied to BOTH Slab and Adsorbate)",
-    )
+    if mtype == "mof":
+        # Reuse the MOF Step 4 preset for both bare-surface and adsorption jobs.
+        relax_mode = st.session_state.get('unified_mof_relaxation_level', 'Normal')
+    elif is_capture:
+        with st.expander("Advanced calculation settings", expanded=False):
+            relax_mode = st.selectbox(
+                "Relaxation level (OCP)", ["Fast", "Normal", "Tight"], index=1,
+                help="Fast: 300 steps, Normal: 600 steps, Tight: 900 steps",
+                key="capture_relaxation_level",
+            )
+    else:
+        relax_mode = st.selectbox(
+            "Relaxation level (OCP)",
+            ["Fast", "Normal", "Tight"],
+            index=1,
+            help="Fast: 300 steps, Normal: 600 steps, Tight: 900 steps (Applied to BOTH Slab and Adsorbate)",
+        )
 
     st.divider()
 
@@ -1315,6 +1351,7 @@ with st.sidebar:
 
     # VOC-mode defaults are defined up front to keep Streamlit reruns stable.
     voc_key = str(st.session_state.get("voc_target", "acetaldehyde"))
+    is_acetone_voc = False
     voc_states = []
     voc_relaxation_policy = "normal_relax"
     st.session_state["voc_relaxation_policy"] = voc_relaxation_policy
@@ -1361,6 +1398,11 @@ with st.sidebar:
         else:
             oer_relaxation_mode = "short_relax"
             oer_manual_cation_indices_text = ""
+    elif is_capture:
+        co2_ads = []
+        orr_ads = []
+        st.caption("Compare CO₂ and water adsorption in the pores." if mtype == "mof"
+                   else "Prepare the surface, then compare CO₂ binding under different water and OH conditions.")
     elif is_voc:
         co2_ads = []
         orr_ads = []
@@ -1370,8 +1412,8 @@ with st.sidebar:
             index=list(VOC_PRESETS.keys()).index(st.session_state.get("voc_target", "acetaldehyde")) if st.session_state.get("voc_target", "acetaldehyde") in VOC_PRESETS else 0,
             format_func=lambda k: VOC_PRESETS[k]["label"],
             key="voc_target",
-            help="SAGE-VOC currently ships with an acetaldehyde preset; the registry is designed for additional VOCs later.",
         )
+        is_acetone_voc = voc_key == "acetone"
         _voc_preset = get_voc_preset(voc_key)
         _voc_routes = dict(_voc_preset.get("routes", {}))
         _route_order = ("reduction", "oxidation")
@@ -1379,18 +1421,17 @@ with st.sidebar:
         _default_route = str(_voc_preset.get("default_route", "oxidation"))
         if _default_route not in _route_keys:
             _default_route = _route_keys[0]
+        _target_changed = st.session_state.get("_voc_target_prev", "acetaldehyde") != voc_key
+        if _target_changed or st.session_state.get("voc_route", _default_route) not in _route_keys:
+            st.session_state["voc_route"] = _default_route
+        st.session_state["_voc_target_prev"] = voc_key
         _prev_route = st.session_state.get("_voc_route_prev", None)
         voc_route = st.selectbox(
-            "Acetaldehyde route",
+            "VOC route",
             _route_keys,
-            index=_route_keys.index(st.session_state.get("voc_route", _default_route)) if st.session_state.get("voc_route", _default_route) in _route_keys else _route_keys.index(_default_route),
+            index=_route_keys.index(_default_route),
             format_func=lambda k: _voc_routes.get(k, {}).get("label", str(k)),
             key="voc_route",
-            help=(
-                "Direct reduction = CH3CHO-to-ethanol direct electroreduction proxies. "
-                "Oxidation = aldehyde activation + acetate/deep-oxidation proxies. "
-                "ECH/co-adsorption route is disabled in this stable branch."
-            ),
         )
         _route_default_states = list(_voc_routes.get(voc_route, {}).get("states", _voc_preset.get("default_states", [])))
         _voc_state_options = list(dict.fromkeys(list(_route_default_states) + list(_voc_preset.get("optional_states", []))))
@@ -1399,7 +1440,8 @@ with st.sidebar:
         # session values from legacy routes from leaking into the active
         # direct-reduction or oxidation routes after code updates/reruns.
         if (
-            _prev_route != voc_route
+            _target_changed
+            or _prev_route != voc_route
             or not _current_voc_states
             or any(str(x) not in set(_voc_state_options) for x in _current_voc_states)
         ):
@@ -1409,32 +1451,35 @@ with st.sidebar:
             "VOC descriptor states",
             _voc_state_options,
             default=[s for s in list(st.session_state.get("voc_states", _route_default_states)) if s in _voc_state_options],
-            help=(
-                "Direct reduction default: H*, CH3CHO*, CH3CH2O*, CH3CH2OH*. "
-                "Oxidation default: OH*, CH3CHO*, CH3CO*, CH3COO*, CO*, COOH*. "
-                "O* is handled in OER mode; CH3COOH* remains optional. "
-                "ECH/co-adsorption states such as H*+CH3CHO* and H*+H* are disabled."
-            ),
+            help=str(_voc_routes.get(voc_route, {}).get("description", "")),
             key="voc_states",
         )
         # VOC descriptors are standardized to Normal relax.
         # This removes ambiguous single-point/short-relax descriptor variants from the user workflow.
         voc_relaxation_policy = "normal_relax"
         st.session_state["voc_relaxation_policy"] = voc_relaxation_policy
-        st.caption("VOC relaxation policy is fixed to Normal relax (slab fixed, anchor locked).")
+        if is_acetone_voc:
+            st.caption("Fragment atoms relax on the prepared, fixed slab. Include any surface hydroxyls in the slab CIF.")
+        else:
+            st.caption("VOC relaxation policy is fixed to Normal relax (slab fixed, anchor locked).")
         st.caption(str(_voc_preset.get("warning", "")))
         if mtype == "oxide":
+            _oxide_site_options = ["geometry_representative", "fast_routed", "extended_scan"]
+            if is_acetone_voc:
+                _oxide_site_options = ["fast_routed", "extended_scan", "geometry_representative"]
             oxide_voc_site_policy = st.selectbox(
                 "Oxide VOC site policy",
-                ["geometry_representative", "fast_routed", "extended_scan"],
+                _oxide_site_options,
                 index=0,
                 format_func=lambda x: {
-                    "geometry_representative": "Geometry representative sites (default: Step-3 ontop/bridge/fcc)",
-                    "fast_routed": "Routed cation/anion sites (diagnostic)",
-                    "extended_scan": "Extended routed site scan (diagnostic)",
+                    "geometry_representative": "Geometry representative sites (Step-3 ontop/bridge/fcc)",
+                    "fast_routed": (
+                        "Near-surface cation sites by element" if is_acetone_voc
+                        else "Routed cation/anion sites (diagnostic)"
+                    ),
+                    "extended_scan": "Extended cation site scan" if is_acetone_voc else "Extended routed site scan (diagnostic)",
                 }.get(str(x), str(x)),
-                key="oxide_voc_site_policy",
-                help="Default keeps Step-3 ontop/bridge/fcc/hollow sites. Routed cation-only modes are diagnostic options for oxide-specific tests.",
+                key="acetone_oxide_site_policy" if is_acetone_voc else "oxide_voc_site_policy",
             )
     else:
         voc_relaxation_policy = "normal_relax"
@@ -1545,12 +1590,15 @@ with st.sidebar:
 # ---------------- STEP 1: Load structure ----------------
 st.markdown("## 1) Load structure")
 
-slab_source_mode = st.radio(
-    "Choose slab source",
-    ["Upload CIF", "Generate from MP bulk (cifgen)"],
-    horizontal=True,
-    key="slab_source_mode",
-)
+if mtype == "mof":
+    slab_source_mode = "Upload CIF"
+else:
+    slab_source_mode = st.radio(
+        "Choose slab source",
+        ["Upload CIF", "Generate from MP bulk (cifgen)"],
+        horizontal=True,
+        key="slab_source_mode",
+    )
 
 prev_mode = st.session_state.get("_slab_source_mode_prev", None)
 if prev_mode is None:
@@ -1567,9 +1615,10 @@ colL, colR = st.columns([1.2, 1.0])
 
 with colL:
     if slab_source_mode == "Upload CIF":
-        slab_file = st.file_uploader("Upload CIF (slab or bulk)", type=["cif"], key="upload_cif")
+        slab_file = st.file_uploader("Upload MOF CIF" if mtype == "mof" else "Upload CIF (slab or bulk)",
+                                     type=["cif"], key="upload_cif")
         if slab_file is not None:
-            file_sig = (slab_file.name, slab_file.size)
+            file_sig = upload_signature(slab_file)
             if st.session_state.get("_upload_sig") != file_sig:
                 st.session_state["_upload_sig"] = file_sig
                 try:
@@ -1623,6 +1672,13 @@ with colR:
 
 
 # ---------------- STEP 2: Surface setup ----------------
+if mtype == 'mof':
+    working = st.session_state.get('atoms_tuned') or st.session_state.get('atoms_loaded')
+    mof_ready = render_mof_preparation(working, relax_mode=relax_mode)
+    mof_prepared = mof_prepared_atoms(working)
+    render_capture_evaluation(mof_prepared if mof_prepared is not None else working,
+                             material_type='mof', stage_ready=mof_ready, relax_mode=relax_mode)
+    st.stop()
 st.markdown("## 2) Surface setup")
 
 working = st.session_state.get("atoms_tuned") or st.session_state.get("atoms_loaded")
@@ -1657,7 +1713,7 @@ else:
 
     stage_labels = {
         0: "2-1. Select slab",
-        1: "2-2. Set vacuum",
+        1: "2-2. Orient surface and set vacuum",
         2: "2-3. Expand XY supercell",
         3: "2-4. Reduce slab thickness",
         4: "2-5. Review prepared slab",
@@ -2006,6 +2062,24 @@ else:
 
         prepared = st.session_state.get("atoms_prepared")
 
+    orientation_ready = bool(prepared.info.get("surface_orientation"))
+    if surface_setup_stage >= 2 and not orientation_ready:
+        st.session_state["surface_setup_stage"] = 1
+        surface_setup_stage = 1
+        st.info("Check the surface orientation before configuring the vacuum and adsorption sites.")
+    if surface_setup_stage == 1:
+        from ocp_app.ui.surface_orientation_view import render_surface_orientation
+        from ocp_app.core.surface_orientation import orientation_fingerprint
+        oriented, orientation_record = render_surface_orientation(prepared)
+        orientation_ready = oriented is not None
+        if orientation_ready:
+            request = tuple(orientation_record["ui_request"])
+            if (st.session_state.get("surface_orientation_last_request") != request
+                    or orientation_fingerprint(prepared) != orientation_record["prepared_fingerprint"]):
+                _push_prepared_update(oriented, "orient_surface", orientation_record)
+                st.session_state["surface_orientation_last_request"] = request
+            prepared = st.session_state["atoms_prepared"]
+
     colA, colB = st.columns([1.15, 0.85])
 
     with colA:
@@ -2086,7 +2160,8 @@ else:
 
     with colB:
         st.markdown("### Preview and common tools")
-        show_atoms_3d(prepared, height=360, width=520, tag="prepared")
+        show_atoms_3d(prepared, height=360, width=520, tag="prepared", wrap=False,
+                      surface_normal=[0., 0., 1.] if orientation_ready else None)
 
         c1, c2 = st.columns(2)
         with c1:
@@ -2103,7 +2178,7 @@ else:
         with c2:
             st.download_button(
                 "Download PREPARED CIF",
-                atoms_to_cif_bytes(prepared, symprec=0.1),
+                atoms_to_cif_bytes(prepared, symprec=None),
                 file_name="prepared_structure.cif",
                 mime="chemical/x-cif",
                 key="dl_prepared_cif",
@@ -2120,7 +2195,7 @@ else:
 
         if surface_setup_stage == 1:
             st.markdown("#### 2-2. Set vacuum")
-            st.caption("Recommended next step: set the z vacuum before XY supercell expansion.")
+            st.caption("Surface orientation is checked first. Then set vacuum along the aligned +Z normal.")
             vac_choice = st.selectbox(
                 "Target vacuum_z",
                 ["20 Å", "30 Å (recommended)", "40 Å", "Custom"],
@@ -2141,14 +2216,14 @@ else:
             target_vac = _vacuum_target_from_ui(vac_choice, vac_custom)
             v1, v2 = st.columns(2)
             with v1:
-                if st.button("Apply vacuum and continue", key="btn_apply_vacuum_common"):
+                if st.button("Apply vacuum and continue", key="btn_apply_vacuum_common", disabled=not orientation_ready):
                     a2 = add_vacuum_z(prepared, total_vacuum_z=float(target_vac), keep_pbc_z=bool(keep_pbc_z))
                     _push_prepared_update(a2, "add_vacuum", {"total_vacuum_z": float(target_vac), "keep_pbc_z": bool(keep_pbc_z)})
                     st.session_state["surface_setup_stage"] = 2
                     st.success(f"Vacuum set to {float(target_vac):.1f} Å.")
                     st.rerun()
             with v2:
-                if st.button("Skip to XY supercell →", key="btn_skip_to_xy"):
+                if st.button("Skip to XY supercell →", key="btn_skip_to_xy", disabled=not orientation_ready):
                     st.session_state["surface_setup_stage"] = 2
                     st.rerun()
             if surface_route == "Slabify from bulk":
@@ -2414,8 +2489,8 @@ else:
             st.markdown("#### 2-6. Surface engineering")
             st.caption(
                 "Generate deterministic single-substitution, single-vacancy, or single-adatom candidates "
-                "from the prepared parent slab. This stage performs structural generation and geometry checks only; "
-                "it does not claim synthesis feasibility or thermodynamic stability."
+                "from the prepared parent slab. Generate → optionally relax with the selected UMA model → apply "
+                "→ compare adsorption in Step 3/4. Relaxation alone does not establish synthesis feasibility or defect stability."
             )
 
             current_sig = structure_content_signature(prepared)
@@ -2426,6 +2501,7 @@ else:
                 st.session_state["surface_engineering_base_atoms"] = prepared.copy()
                 st.session_state["surface_engineering_base_signature"] = current_sig
                 st.session_state["surface_engineering_applied_signature"] = None
+                st.session_state['surface_engineering_focus_position'] = None
                 st.session_state["surface_engineering_candidates"] = []
                 st.session_state["surface_engineering_selected_index"] = 0
                 st.session_state["surface_engineering_candidate_select"] = 0
@@ -2435,13 +2511,15 @@ else:
                 base_atoms = base_atoms.copy()
 
             base_analysis = analyze_parent_slab(base_atoms)
+            st.caption(f"Depth selection: {base_analysis.get('depth_reference', 'upper atomic planes')}. "
+                       "For oxides the upper cation and anion planes are selectable separately; review local accessibility.")
             base_symbols = sorted(set(base_atoms.get_chemical_symbols()))
             st.write(
                 f"- Parent: **{base_atoms.get_chemical_formula()}**, "
                 f"**{len(base_atoms)} atoms**, "
                 f"**{len(base_analysis.get('layers', []))} z-layers**"
             )
-            if applied_sig and current_sig == applied_sig:
+            if applied_sig and current_sig == applied_sig and st.session_state.get('surface_engineering_applied_candidate_id'):
                 st.info("An engineered candidate is currently applied. New candidates are still generated from the preserved parent slab.")
 
             operation = st.radio(
@@ -2481,15 +2559,23 @@ else:
                     st.session_state["surface_engineering_manual_site_index"] = None
 
             candidates = st.session_state.get("surface_engineering_candidates", []) or []
+            previous_candidates = candidates
             generation_error = None
 
             if operation == "Single substitution":
                 c1, c2, c3 = st.columns(3)
                 with c1:
-                    host = st.selectbox("Host element", base_symbols, key="eng_sub_host")
+                    cation_symbols = [s for s in base_symbols if s not in ANION_SYMBOLS and s != 'H']
+                    preferred_host = max(cation_symbols, key=lambda s: base_atoms.get_chemical_symbols().count(s)) if cation_symbols else base_symbols[0]
+                    host = st.selectbox("Host element", base_symbols, index=base_symbols.index(preferred_host), key="eng_sub_host")
                 with c2:
                     dopant_options = [s for s in chemical_symbols[1:] if s and s != host]
-                    preferred_dopant = "Ag" if str(host) != "Ag" else "Cu"
+                    preferred_dopant = {'Ti':'Zr', 'Zr':'Ti', 'Zn':'Mg', 'Mg':'Zn', 'Ru':'Ir'}.get(str(host), 'Ag' if str(host) != 'Ag' else 'Cu')
+                    if st.session_state.get('_eng_previous_host') != host:
+                        st.session_state['_eng_previous_host'] = host
+                        st.session_state['eng_sub_dopant'] = preferred_dopant
+                        st.session_state.pop('eng_sub_host_oxidation', None)
+                        st.session_state.pop('eng_sub_dopant_oxidation', None)
                     dopant_default = dopant_options.index(preferred_dopant) if preferred_dopant in dopant_options else 0
                     dopant = st.selectbox(
                         "Dopant element",
@@ -2497,6 +2583,9 @@ else:
                         index=dopant_default,
                         key="eng_sub_dopant",
                     )
+                    if st.session_state.get('_eng_previous_dopant') != dopant:
+                        st.session_state['_eng_previous_dopant'] = dopant
+                        st.session_state.pop('eng_sub_dopant_oxidation', None)
                 with c3:
                     depth = st.selectbox(
                         "Depth",
@@ -2514,7 +2603,7 @@ else:
                 dopant_oxidation_state = None
                 shared_ligand_weight = 0.50
 
-                with st.expander("Local geometry initialization", expanded=True):
+                with st.expander("Advanced starting-geometry settings", expanded=False):
                     if material_class == "oxide":
                         suggestions = suggested_substitution_oxidation_states(
                             base_atoms,
@@ -2595,7 +2684,7 @@ else:
 
                         local_adjustment = st.checkbox(
                             "Apply oxide polyhedron initialization",
-                            value=True,
+                            value=False,
                             key="eng_sub_local_adjustment",
                             help="This is a starting-geometry adjustment, not an energy relaxation.",
                         )
@@ -2654,7 +2743,7 @@ else:
                         )
                         local_adjustment = st.checkbox(
                             "Apply metallic radius-guided initialization",
-                            value=True,
+                            value=False,
                             key="eng_sub_local_adjustment",
                         )
                         g1, g2, g3 = st.columns(3)
@@ -2921,6 +3010,26 @@ else:
                 st.error(f"Candidate generation failed: {generation_error}")
 
             candidates = st.session_state.get("surface_engineering_candidates", []) or []
+            control_keys = {
+                'Single substitution': ['eng_sub_host', 'eng_sub_dopant', 'eng_sub_depth', 'eng_sub_local_adjustment',
+                    'eng_sub_host_oxidation', 'eng_sub_dopant_oxidation', 'eng_sub_adjustment_strength',
+                    'eng_sub_adjustment_shells', 'eng_sub_max_local_displacement', 'eng_sub_shared_ligand_weight'],
+                'Single vacancy': ['eng_vac_element', 'eng_vac_depth'],
+                'Single adatom': ['eng_ad_element', 'eng_ad_site_kinds', 'eng_ad_distance_scale'],
+            }.get(operation, [])
+            request = json.dumps([base_sig, operation, selection_policy,
+                {k: st.session_state.get(k) for k in control_keys},
+                st.session_state.get('surface_engineering_manual_atom_index') if selection_policy == 'Manual position' else None,
+                st.session_state.get('surface_engineering_manual_site_index') if selection_policy == 'Manual position' else None],
+                sort_keys=True, default=str)
+            if candidates and candidates is not previous_candidates:
+                st.session_state['surface_engineering_generation_request'] = request
+            elif candidates and st.session_state.get('surface_engineering_generation_request') != request:
+                candidates = []
+                st.session_state['surface_engineering_candidates'] = []
+                st.session_state['surface_engineering_selected_index'] = 0
+                st.session_state['surface_engineering_candidate_select'] = 0
+                st.info('Inputs changed. Generate candidates again before applying a structure.')
             if candidates:
                 summary_df = pd.DataFrame(candidate_summary_records(candidates))
                 st.markdown("##### Generated candidates")
@@ -2951,6 +3060,28 @@ else:
                     st.write(f"- Candidate ID: `{selected.candidate_id}`")
                     st.write(f"- Validation: **{selected.validation.get('status', 'unknown')}**")
                     st.write(f"- Formula: **{selected.atoms.get_chemical_formula()}**")
+                    engineering_model_matches = (
+                        not selected.relaxation or model_identity_matches_profile(
+                            selected.relaxation.get('model_identity'), selected_model_profile))
+                    if selected.relaxation:
+                        r = selected.relaxation
+                        if not r.get('archive_dir'):
+                            archive_dir = Path(tempfile.gettempdir()) / 'sage_surface_engineering_runs' / uuid.uuid4().hex
+                            archive_dir.mkdir(parents=True, exist_ok=True)
+                            r['archive_dir'] = str(archive_dir)
+                            (archive_dir / 'candidate.zip').write_bytes(export_engineered_candidates_zip([selected]))
+                        identity = r.get('model_identity', {})
+                        st.write(f"- ML relaxation: **{'converged' if r.get('converged') else 'not converged'}** · "
+                                 f"{identity.get('model', '?')} / {identity.get('task', '?')}")
+                        st.write(f"- Maximum force: **{r.get('max_force_eV_A', float('nan')):.4f} eV/Å**")
+                        st.write(f"- Relaxation energy change: **{r.get('energy_change_eV', float('nan')):+.4f} eV**")
+                        st.caption('Energy change is for this candidate composition only. It is not a defect formation energy.')
+                        if not engineering_model_matches:
+                            st.warning('The calculation model has changed. Reoptimize the candidates with the current model before applying them.')
+                        if 'adatom_bound' in r:
+                            st.write(f"- Adatom remains bound: **{r['adatom_bound']}** · movement **{r['adatom_displacement_A']:.3f} Å**")
+                    else:
+                        st.caption('Initial geometry only. Relax the candidate or let the subsequent reaction calculation relax it.')
                     st.write(
                         f"- Minimum distance: **{_safe_float(selected.validation.get('minimum_distance_A')):.3f} Å**"
                     )
@@ -2986,13 +3117,29 @@ else:
                     for warn in selected.validation.get("warnings", []) or []:
                         st.warning(str(warn))
 
+                if st.button('Relax selected candidate (UMA)', key='btn_eng_relax_selected',
+                             disabled=(selected.validation.get('status') == 'reject')):
+                    try:
+                        with st.spinner('Optimizing the modified surface with the selected model…'):
+                            archive_dir = Path(tempfile.gettempdir()) / 'sage_surface_engineering_runs' / uuid.uuid4().hex
+                            archive_dir.mkdir(parents=True, exist_ok=True)
+                            relaxed = relax_candidate_with_model(selected, selected_model_profile, relax_mode=relax_mode,
+                                logfile=str(archive_dir / 'relaxation.log'))
+                            relaxed.relaxation['archive_dir'] = str(archive_dir)
+                            (archive_dir / 'candidate.zip').write_bytes(export_engineered_candidates_zip([relaxed]))
+                        candidates[int(selected_index)] = relaxed
+                        st.session_state['surface_engineering_candidates'] = candidates
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f'Candidate relaxation failed: {exc}')
                 zip_bytes = export_engineered_candidates_zip(candidates)
                 a1, a2, a3 = st.columns(3)
                 with a1:
                     if st.button(
                         "Apply selected candidate",
                         key="btn_eng_apply_selected",
-                        disabled=(selected.validation.get("status") == "reject"),
+                        disabled=(selected.validation.get("status") == "reject" or not engineering_model_matches or
+                                  bool(selected.relaxation) and not selected.relaxation.get('converged', False)),
                     ):
                         _push_prepared_update(
                             selected.atoms.copy(),
@@ -3002,10 +3149,21 @@ else:
                                 "label": selected.label,
                                 "recipe": selected.recipe.as_dict(),
                                 "validation": selected.validation,
+                                "atom_provenance": selected.atom_provenance,
+                                "relaxation": selected.relaxation,
                             },
                         )
                         st.session_state["surface_engineering_applied_signature"] = structure_content_signature(selected.atoms)
                         st.session_state["surface_engineering_applied_candidate_id"] = selected.candidate_id
+                        st.session_state.pop('last_run', None)
+                        st.session_state.pop('capture_last_run', None)
+                        if selected.recipe.operation == 'single_adatom':
+                            focus_position = selected.atoms.positions[int(selected.atom_provenance['added_child_index'])]
+                        elif selected.recipe.operation == 'single_vacancy':
+                            focus_position = base_atoms.positions[int(selected.recipe.target_indices[0])]
+                        else:
+                            focus_position = selected.atoms.positions[int(selected.recipe.target_indices[0])]
+                        st.session_state['surface_engineering_focus_position'] = tuple(float(x) for x in focus_position)
                         st.success(f"Applied {selected.label}.")
                         st.rerun()
                 with a2:
@@ -3032,8 +3190,11 @@ else:
                             "surface_engineering_reset",
                             {"source": "preserved_parent_slab"},
                         )
-                        st.session_state["surface_engineering_applied_signature"] = structure_content_signature(parent_copy)
+                        st.session_state["surface_engineering_applied_signature"] = None
                         st.session_state["surface_engineering_applied_candidate_id"] = None
+                        st.session_state['surface_engineering_focus_position'] = None
+                        st.session_state.pop('last_run', None)
+                        st.session_state.pop('capture_last_run', None)
                         st.rerun()
             with b2:
                 if st.button("Surface engineering reviewed", key="btn_eng_reviewed"):
@@ -3049,6 +3210,16 @@ else:
                 _push_prepared_update(a2, "set_pbc_z", {"pbc_z": False})
                 st.success("pbc_z=False applied (temporary).")
                 st.rerun()
+
+# ---------------- CO2 CAPTURE: sites/calculation/results on the prepared slab ----------------
+if is_capture:
+    _ensure_prepared_uptodate()
+    render_capture_evaluation(
+        st.session_state.get("atoms_prepared"), model_profile=selected_model_profile.key, material_type=mtype,
+        stage_ready=int(st.session_state.get("surface_setup_stage", 0)) >= 5,
+        relax_mode=relax_mode,
+    )
+    st.stop()
 
 # ---------------- STEP 3: Site selection (Geometry / ML) ----------------
 st.markdown("## 3) Site selection")
@@ -3196,7 +3367,7 @@ else:
         if slab_prerelax_meta_ui:
             st.caption(f"Surface conditioning applied (class={surfactant_class}, jiggle={cond_jiggle_amp:.2f} Å).")
     st.markdown("### A. Site generation mode")
-    site_generation_mode = st.radio(
+    site_generation_mode = "Geometry auto-detection" if is_acetone_voc else st.radio(
         "Choose how Step 3 should generate candidate sites",
         ["Geometry auto-detection", "ML-assisted screening"],
         index=0,
@@ -3219,14 +3390,41 @@ else:
     else:
         st.caption("AdsorbML-lite screening uses geometry-generated seeds first, then ranks candidates with ML.")
 
+    atoms_for_sites_eff = atoms_for_sites_eff.copy() if atoms_for_sites_eff is not None else None
+    oxide_d2_target_symbols = None
+    if is_her and mtype == "oxide":
+        st.markdown("### D2 metal-H* candidates")
+        st.caption("D2 candidates follow the v1.1.0 interface-bridge and oxide-cation policy, regenerated after clean-slab relaxation.")
+        try:
+            from ocp_app.core.oxide_descriptor import _build_reactive_h_targets_oxide, _add_d2_h_seed_at_anchor
+            d2_preview_targets = _build_reactive_h_targets_oxide(atoms_for_sites_eff, max_per_kind=2)
+            st.dataframe(pd.DataFrame([{'label': t['site_label'], 'kind': t['site_kind'],
+                                       'support atoms': ','.join(map(str, t['surface_indices'])),
+                                       'metals': t.get('surface_metal_symbols', '')}
+                                      for t in d2_preview_targets]), use_container_width=True)
+            if d2_preview_targets:
+                d2_label = st.selectbox("D2 H* site to preview", [t['site_label'] for t in d2_preview_targets], key="d2_preview_site")
+                target = next(t for t in d2_preview_targets if t['site_label'] == d2_label)
+                d2_preview = _add_d2_h_seed_at_anchor(atoms_for_sites_eff, target["xy"], target["initial_xyz"], height=1.05)
+                show_atoms_3d(d2_preview, height=420, width=900, tag="d2_metal_h_seed")
+                st.download_button("Download D2 H* preview CIF", atoms_to_cif_bytes(d2_preview),
+                                   file_name=f"{d2_label}_H.cif", mime="chemical/x-cif", key="d2_preview_download")
+            else:
+                st.warning("No exposed metal-H* candidates for the selected elements.")
+        except Exception as exc:
+            st.error(f"D2 candidate generation failed: {exc}")
+
     if not ml_enabled:
-        st.markdown("### Geometry representative sites")
-        max_rep = st.slider("Max representative sites per kind", 1, 3, 2, key="max_sites_kind")
+        st.markdown("### D1 O-H protonation sites" if (is_her and mtype == "oxide") else "### Geometry representative sites")
+        acetone_cation_sites = is_acetone_voc and mtype == "oxide" and oxide_voc_site_policy != "geometry_representative"
+        if not acetone_cation_sites:
+            max_rep = st.slider("Max representative sites per kind", 1, 3, 2, key="max_sites_kind")
 
         try:
             if mtype == "metal":
                 auto_sites = detect_metal_111_sites(atoms_for_sites_eff)
-                rep_sites = select_representative_sites(auto_sites, per_kind=int(max_rep))
+                rep_sites = select_engineered_representatives(auto_sites, atoms=atoms_for_sites_eff,
+                    focus_position=st.session_state.get('surface_engineering_focus_position'), per_kind=int(max_rep))
             else:
                 if is_her:
                     rep_sites = _generate_oxide_her_oanchor_sites(atoms_for_sites_eff, max_sites=max(1, int(max_rep) * 2), z_window=2.2, min_xy_sep=1.5)
@@ -3236,11 +3434,21 @@ else:
                         atoms_for_sites_eff,
                         max_sites=int(max_rep),
                     )
+                elif acetone_cation_sites:
+                    rep_site_map = {
+                        record["site_label"]: record["site"]
+                        for record in find_acetone_oxide_sites(atoms_for_sites_eff, oxide_voc_site_policy)
+                    }
+                    rep_sites = list(rep_site_map.values())
                 else:
                     auto_sites = detect_oxide_surface_sites(atoms_for_sites_eff)
-                    rep_sites = select_representative_sites(auto_sites, per_kind=int(max_rep))
+                    rep_sites = select_engineered_representatives(auto_sites, atoms=atoms_for_sites_eff,
+                        focus_position=st.session_state.get('surface_engineering_focus_position'), per_kind=int(max_rep))
 
-            rep_site_map = {f"{s.kind}_{i}": s for i, s in enumerate(rep_sites)}
+            if rep_site_map is None:
+                rep_site_map = {f"{s.kind}_{i}": s for i, s in enumerate(rep_sites)}
+            if st.session_state.get('surface_engineering_focus_position') is not None:
+                st.caption('Geometry representatives include sites near the applied surface modification.')
 
             st.dataframe(
                 pd.DataFrame([{"label": k, "kind": v.kind, "x": float(v.position[0]), "y": float(v.position[1])} for k, v in rep_site_map.items()]),
@@ -3248,13 +3456,15 @@ else:
             )
 
             if rep_sites:
-                st.markdown("#### 3D Preview (Geometry seeds)")
+                st.markdown("#### 3D Preview (D1 O-H protonation probe)" if (is_her and mtype == "oxide") else "#### 3D Preview (Geometry seeds)")
+                if is_her and mtype == "oxide":
+                    st.caption("This panel shows O-H protonation on exposed support oxygen. Use the D2 panel above to inspect metal-H* adsorption.")
                 if is_her:
                     preview_ads_options = ["H*"]
                 elif is_oxygen:
                     preview_ads_options = orr_ads if orr_ads else ["OOH*", "O*", "OH*"]
                 elif is_voc:
-                    preview_ads_options = voc_states if voc_states else ["CH3CHO*", "H*", "CH3CH2O*", "CH3CH2OH*"]
+                    preview_ads_options = voc_states or _route_default_states
                 else:
                     preview_ads_options = co2_ads if co2_ads else ["COOH*", "CO*"]
                 preview_ads = st.selectbox("Preview adsorbate", preview_ads_options, index=0, key="preview_ads_geom")
@@ -3281,11 +3491,25 @@ else:
                     export_ads_label = "H"
                 else:
                     export_ads_label = preview_ads.replace("*", "")
-                    for s in preview_sites:
-                        slabs_ads.append(build_adsorbate_preview_slab(atoms_for_sites_eff, s, preview_ads, dz=1.8, ref_dir="ref_gas"))
+                    if is_acetone_voc:
+                        preview_seeds = _voc_preset["fragment_seeds"][preview_ads]
+                        seed = st.selectbox(
+                            "Initial anchor", preview_seeds, format_func=lambda value: value[0], key="acetone_preview_anchor",
+                        ) if len(preview_seeds) > 1 else preview_seeds[0]
+                        slabs_ads = [
+                            build_acetone_fragment_seed(atoms_for_sites_eff, site, preview_ads, seed=seed)[0]
+                            for site in preview_sites
+                        ]
+                    else:
+                        slabs_ads = [
+                            build_adsorbate_preview_slab(atoms_for_sites_eff, site, preview_ads, dz=1.8, ref_dir="ref_gas")
+                            for site in preview_sites
+                        ]
 
                 if preview_sites and slabs_ads:
-                    site_labels = [f"{getattr(s, 'kind', 'site')}_{i}" for i, s in enumerate(preview_sites)]
+                    site_labels = list(rep_site_map) if is_acetone_voc else [
+                        f"{getattr(s, 'kind', 'site')}_{i}" for i, s in enumerate(preview_sites)
+                    ]
                     selected_label = st.selectbox("Select site to view", site_labels, index=0, key="geom_view_site_label")
                     idx = site_labels.index(selected_label)
                     show_atoms_3d(slabs_ads[idx], height=420, width=900, tag=f"geom_seed_{idx}")
@@ -3293,8 +3517,14 @@ else:
                     if st.button("Export preview CIFs (zip)", key="btn_export_previews"):
                         zip_buf = BytesIO()
                         with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
-                            for i, (s, ads_slab) in enumerate(zip(preview_sites, slabs_ads)):
-                                zf.writestr(f"{s.kind}_{i}_{export_ads_label}.cif", atoms_to_cif_bytes(ads_slab, symprec=0.1))
+                            for label, ads_slab in zip(site_labels, slabs_ads):
+                                if is_acetone_voc:
+                                    with BytesIO() as cif_buffer:
+                                        write(cif_buffer, ads_slab, format="cif", wrap=False)
+                                        cif_bytes = cif_buffer.getvalue()
+                                else:
+                                    cif_bytes = atoms_to_cif_bytes(ads_slab, symprec=0.1)
+                                zf.writestr(f"{label}_{export_ads_label}.cif", cif_bytes)
                         zip_buf.seek(0)
                         st.download_button(
                             "Download preview_sites.zip",
@@ -3636,6 +3866,7 @@ else:
     oxide_descriptor_mode = "Full 2-stage profile (recommended)"
     oxide_descriptor_max_reactive_per_kind = 2
     oxide_descriptor_pair_limit = 6
+    oxide_d2_relaxation_scope = "partial"
     if is_her and (mtype == "oxide"):
         st.markdown("### Oxide HER descriptor mode")
         oxide_descriptor_mode = st.selectbox(
@@ -3668,7 +3899,7 @@ else:
             )
         st.caption("D3 / H₂ pairing proxy is disabled in the current app build. The code skeleton is retained only as commented legacy logic.")
 
-        # Oxide HER descriptor relaxation is intentionally not user-selectable.
+        # D1 is constrained; D2 has its own substrate-relaxation selection.
         # A single UI-level relaxation control cannot describe both descriptor stages:
         #   D1 = constrained/rigid O-site OH descriptor handling
         #   D2_Hreact = partial metal-cation-centered H* relaxation
@@ -3676,10 +3907,8 @@ else:
         her_relaxation_scope = "rigid"
         her_n_fix_layers = 2
         st.caption(
-            "Oxide HER descriptor relaxation policy is fixed internally: "
-            "D1 uses constrained/rigid O-site OH handling; "
-            "D2_Hreact uses partial metal-cation-centered H* relaxation. "
-            "The metal HER workflow is unchanged."
+            "Oxide HER descriptor relaxation policy: D1 uses constrained/rigid O-site OH handling; "
+            "D2_Hreact uses partial relaxation with the bottom two z levels fixed (v1.1.0)."
         )
 
     with st.expander("Advanced electrochemical correction", expanded=False):
@@ -3716,15 +3945,11 @@ else:
     # CO2RR and VOC runs now execute only their selected descriptor states.
 
     # Auto-selected sites for calculation (applies to both HER/CO2RR)
-    use_auto_sites_for_calc = st.checkbox(
-        "Use auto-selected sites for calculation",
-        value=True,
-        key="use_auto_sites_for_calc",
-    )
-
     final_user_sites = None
-    if use_auto_sites_for_calc:
-        if st.session_state.get("ml_union_site_map") is not None and not (is_oer and mtype == "oxide"):
+    if is_acetone_voc and mtype == "oxide" and oxide_voc_site_policy != "geometry_representative":
+        st.info("Acetone fragment sites are selected by cation element after slab relaxation.")
+    elif st.checkbox("Use auto-selected sites for calculation", value=True, key="use_auto_sites_for_calc"):
+        if st.session_state.get("ml_union_site_map") is not None and not is_acetone_voc and not (is_oer and mtype == "oxide"):
             st.info("Auto sites source: ML screening union-sites (from Step 3).")
             final_user_sites = st.session_state.get("ml_union_site_map")
         elif st.session_state.get("ml_union_site_map") is not None and (is_oer and mtype == "oxide"):
@@ -3743,7 +3968,8 @@ else:
                 per_kind = int(st.session_state.get("max_sites_kind", 2))
                 if mtype == "metal":
                     auto_sites = detect_metal_111_sites(atoms_for_calc)
-                    rep_sites = select_representative_sites(auto_sites, per_kind=per_kind)
+                    rep_sites = select_engineered_representatives(auto_sites, atoms=atoms_for_calc,
+                        focus_position=st.session_state.get('surface_engineering_focus_position'), per_kind=per_kind)
                     rep_site_map_for_calc = {f"{s.kind}_{i}": s for i, s in enumerate(rep_sites)}
                     final_user_sites = rep_site_map_for_calc
                 else:
@@ -3770,7 +3996,8 @@ else:
                         final_user_sites = rep_site_map_for_calc
                     else:
                         auto_sites = detect_oxide_surface_sites(atoms_for_calc)
-                        rep_sites = select_representative_sites(auto_sites, per_kind=per_kind)
+                        rep_sites = select_engineered_representatives(auto_sites, atoms=atoms_for_calc,
+                            focus_position=st.session_state.get('surface_engineering_focus_position'), per_kind=per_kind)
                         rep_site_map_for_calc = {f"{s.kind}_{i}": s for i, s in enumerate(rep_sites)}
                         final_user_sites = rep_site_map_for_calc
             except Exception as e:
@@ -3854,8 +4081,7 @@ else:
             st.warning(f"CHGNet slab pre-relax (calc) skipped due to error: {_e}")
             atoms_for_calc_run, slab_prerelax_meta_calc = atoms_for_calc, None
 
-        slab_path = uploads / "slab.cif"
-        write(slab_path, atoms_for_calc_run, format="cif")
+        slab_path = write_calculation_input(atoms_for_calc_run, uploads)
 
         oxide_her_calc_audit = None
         co2rr_air_summary = None
@@ -3898,6 +4124,7 @@ else:
                 if mtype == "metal":
                     csv_path, meta = run_metal_che(
                         str(slab_path),
+                        model_profile=selected_model_profile.key,
                         sites=manual_sites,
                         relax_mode=relax_mode,
                         user_ads_sites=final_user_sites if final_user_sites else None,
@@ -3912,6 +4139,7 @@ else:
                 else:
                     csv_path, meta = run_oxide_che(
                         str(slab_path),
+                        model_profile=selected_model_profile.key,
                         sites=manual_sites,
                         relax_mode=relax_mode,
                         user_ads_sites=final_user_sites if final_user_sites else None,
@@ -3935,6 +4163,7 @@ else:
                     if mtype == "metal":
                         csv_path, meta = run_metal_oer_che(
                             str(slab_path),
+                            model_profile=selected_model_profile.key,
                             sites=manual_sites,
                             relax_mode=relax_mode,
                             user_ads_sites=final_user_sites if final_user_sites else None,
@@ -3961,6 +4190,7 @@ else:
                         _oer_sites_for_detector = tuple(f"oer_cation_{i}" for i in range(max(1, int(_oer_site_cap))))
                         csv_path, meta = run_oxide_oer_che(
                             str(slab_path),
+                            model_profile=selected_model_profile.key,
                             sites=_oer_sites_for_detector,
                             relax_mode=relax_mode,
                             user_ads_sites=final_user_sites if final_user_sites else None,
@@ -3980,6 +4210,7 @@ else:
                 if mtype == "metal":
                     csv_path, meta = run_metal_voc_proxy(
                         str(slab_path),
+                        model_profile=selected_model_profile.key,
                         sites=manual_sites,
                         relax_mode=relax_mode,
                         user_ads_sites=final_user_sites if final_user_sites else None,
@@ -3987,11 +4218,12 @@ else:
                         voc_route=_voc_route,
                         descriptor_states=_voc_states,
                         voc_relaxation_policy="normal_relax",
-                        oxide_voc_site_policy=str(st.session_state.get("oxide_voc_site_policy", oxide_voc_site_policy)),
+                        oxide_voc_site_policy=oxide_voc_site_policy,
                     )
                 else:
                     csv_path, meta = run_oxide_voc_proxy(
                         str(slab_path),
+                        model_profile=selected_model_profile.key,
                         sites=manual_sites,
                         relax_mode=relax_mode,
                         user_ads_sites=final_user_sites if final_user_sites else None,
@@ -3999,7 +4231,7 @@ else:
                         voc_route=_voc_route,
                         descriptor_states=_voc_states,
                         voc_relaxation_policy="normal_relax",
-                        oxide_voc_site_policy=str(st.session_state.get("oxide_voc_site_policy", oxide_voc_site_policy)),
+                        oxide_voc_site_policy=oxide_voc_site_policy,
                     )
             else:
                 # ── CO2RR branch ───────────────────────────────────────
@@ -4013,6 +4245,7 @@ else:
                 if mtype == "metal":
                     csv_path, meta = run_metal_co2rr_che(
                         str(slab_path),
+                        model_profile=selected_model_profile.key,
                         sites=manual_sites,
                         relax_mode=relax_mode,
                         user_ads_sites=final_user_sites if final_user_sites else None,
@@ -4022,6 +4255,7 @@ else:
                 else:
                     csv_path, meta = run_oxide_co2rr_che(
                         str(slab_path),
+                        model_profile=selected_model_profile.key,
                         sites=manual_sites,
                         relax_mode=relax_mode,
                         user_ads_sites=final_user_sites if final_user_sites else None,
@@ -4039,6 +4273,7 @@ else:
                         if mtype == "metal":
                             co2rr_air_oxygen_csv, co2rr_air_oxygen_meta = run_metal_oer_che(
                                 str(slab_path),
+                                model_profile=selected_model_profile.key,
                                 out_root=_oxygen_out_root,
                                 sites=manual_sites,
                                 relax_mode=relax_mode,
@@ -4052,6 +4287,7 @@ else:
                             _air_oer_sites = tuple(f"co2rr_air_oer_cation_{i}" for i in range(max(1, int(_air_site_cap))))
                             co2rr_air_oxygen_csv, co2rr_air_oxygen_meta = run_oxide_oer_che(
                                 str(slab_path),
+                                model_profile=selected_model_profile.key,
                                 out_root=_oxygen_out_root,
                                 sites=_air_oer_sites,
                                 relax_mode=relax_mode,
@@ -4344,6 +4580,7 @@ if last_run is not None:
     df_unrel = last_run.get("df_unrel")
     df_diag = last_run.get("df_diag") if bool(last_run.get("is_voc")) else pd.DataFrame()
     meta = last_run.get("meta") or {}
+    render_result_model(meta)
     voc_pathway_summary = last_run.get("voc_pathway_summary") or (meta.get("VOC_PATHWAY_SUMMARY") if isinstance(meta, dict) else None)
     co2rr_pathway_summary = last_run.get("co2rr_pathway_summary") or (meta.get("CO2RR_PATHWAY_SUMMARY") if isinstance(meta, dict) else None)
     mode_label = last_run.get("mode_label", "HER" if last_run.get("is_her") else ("VOC" if last_run.get("is_voc") else "CO2RR"))
@@ -4622,10 +4859,7 @@ if last_run is not None:
 
         # OER oxygen-intermediate summary, if produced by CHE_mode.
         try:
-            _csvp = Path(str(last_run.get("csv_path", "")))
-            _summary_path = _csvp.parent / "results_oer_competition_summary.csv"
-            if not _summary_path.is_file():
-                _summary_path = None
+            _summary_path = current_oer_summary_path(meta)
             if _summary_path is not None:
                 st.markdown("### OER step summary")
                 _sumdf = pd.read_csv(_summary_path)

@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sage-electrocatalyst"
-version = "1.0.0"
+version = "1.2.0"
 description = "Surface Adsorption and Geometry Evaluator — workflow-integrated electrocatalyst screening"
 readme = "README.md"
 license = {text = "AGPL-3.0"}
-requires-python = ">=3.10"
+requires-python = ">=3.11,<3.15"
 authors = [
     {name = "Junhe Park", email = "p5042939@gmail.com"},
 ]
@@ -27,7 +27,6 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Chemistry",
     "License :: OSI Approved :: GNU Affero General Public License v3",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
 ]
@@ -37,6 +36,9 @@ dependencies = [
     "streamlit>=1.28",
     "numpy>=1.24",
     "pandas>=1.5",
+    "pydantic>=2.0",
+    "matplotlib>=3.5",
+    "plotly>=5.0",
     "torch>=2.0",
 
     # Atomistic simulation
@@ -45,7 +47,7 @@ dependencies = [
 
     # ML potentials
     "chgnet>=0.3",
-    "fairchem-core>=2.0",
+    "fairchem-core==2.23.0",
 
     # Structure visualization
     "py3Dmol>=2.0",

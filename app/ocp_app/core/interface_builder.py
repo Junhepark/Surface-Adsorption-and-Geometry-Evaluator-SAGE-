@@ -1,4 +1,5 @@
 import numpy as np
+from ase.constraints import FixAtoms
 
 from ocp_app.core.surface_families import _infer_interface_surface_family
 from ocp_app.core.slabify import slabify_from_bulk, _pick_best_slab_candidate_auto
@@ -137,16 +138,25 @@ def _stack_interface_pair(substrate_atoms, film_atoms, gap: float = 2.5, shift_f
 
     pos_s = sub.get_positions()
     pos_s[:, 2] -= float(np.min(pos_s[:, 2]))
-    sub.set_positions(pos_s)
+    sub.set_positions(pos_s, apply_constraint=False)
     top_s = float(np.max(pos_s[:, 2]))
 
     pos_f = film.get_positions()
     pos_f[:, 2] -= float(np.min(pos_f[:, 2]))
     pos_f += shift_vec
     pos_f[:, 2] += top_s + float(gap)
-    film.set_positions(pos_f)
+    film.set_positions(pos_f, apply_constraint=False)
 
     combo = sub + film
+    # ASE concatenation retains only the first object's constraints. Preserve
+    # film FixAtoms with the concatenated index offset as well.
+    film_fixed = []
+    for constraint in film.constraints:
+        if not isinstance(constraint, FixAtoms):
+            raise ValueError("Interface stacking cannot silently discard a film constraint; only FixAtoms is supported.")
+        film_fixed.extend((constraint.get_indices() + len(sub)).tolist())
+    if film_fixed:
+        combo.set_constraint([*combo.constraints, FixAtoms(indices=film_fixed)])
     max_z = float(np.max(combo.get_positions()[:, 2]))
     new_cell = cell.copy()
     if abs(new_cell[2, 0]) < 1e-6 and abs(new_cell[2, 1]) < 1e-6:

@@ -239,7 +239,9 @@ def validate_structure(
             flag = "warning"
         elif ratio > 1.50:
             # Too long → warning (but suppress for anion-anion exception pairs)
-            if pair in LONG_DISTANCE_IGNORE:
+            first, second = pair.split('-')
+            isolated_same_element = first == second and atoms.get_chemical_symbols().count(first) == 1
+            if pair in LONG_DISTANCE_IGNORE or isolated_same_element:
                 # Keep in table but do not raise a warning
                 flag = "ok"
             else:

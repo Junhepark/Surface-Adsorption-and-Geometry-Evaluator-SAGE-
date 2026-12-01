@@ -4,6 +4,7 @@ from typing import Dict, Iterable, List, Sequence
 
 import numpy as np
 from ase import Atoms
+from ase.constraints import FixAtoms
 
 from .environment import analyze_parent_slab
 from .ionic_radii import ionic_radius
@@ -159,6 +160,9 @@ def oxide_polyhedron_substitution_initialization(
 
     analysis = analyze_parent_slab(atoms)
     protected = _protected_bottom_indices(analysis, int(protect_bottom_layers))
+    for constraint in atoms.constraints:
+        if isinstance(constraint, FixAtoms):
+            protected.update(int(i) for i in constraint.get_indices())
     ligands = _first_coordination_shell(
         atoms,
         target_index=idx,
@@ -296,10 +300,7 @@ def oxide_polyhedron_substitution_initialization(
         })
 
     child.positions[idx] = center
-    try:
-        child.wrap()
-    except Exception:
-        pass
+    # Do not wrap fixed atoms away from the preserved parent coordinates.
 
     metadata.update({
         "applied": bool(moved),

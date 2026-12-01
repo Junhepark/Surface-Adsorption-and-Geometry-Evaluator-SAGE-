@@ -53,6 +53,8 @@ class EngineeredStructure:
     label: str
     validation: Dict[str, Any]
     atom_provenance: Dict[str, Any] = field(default_factory=dict)
+    relaxation: Dict[str, Any] = field(default_factory=dict)
+    initial_atoms: Atoms | None = None
 
     def summary_record(self) -> Dict[str, Any]:
         v = dict(self.validation or {})
@@ -83,4 +85,8 @@ class EngineeredStructure:
             "n_errors": len(v.get("errors", []) or []),
             "n_warnings": len(v.get("warnings", []) or []),
             "minimum_distance_A": v.get("minimum_distance_A", None),
+            "ML_relaxed": bool(self.relaxation),
+            "converged": self.relaxation.get('converged'),
+            "max_force_eV_A": self.relaxation.get('max_force_eV_A'),
+            "same_composition_energy_change_eV": self.relaxation.get('energy_change_eV'),
         }

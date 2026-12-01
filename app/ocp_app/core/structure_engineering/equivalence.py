@@ -95,6 +95,7 @@ def site_environment_key(
     support_env = tuple(sorted(environment_by_index[int(i)].environment_key for i in support))
     payload = {
         "kind": canonical_site_kind(str(site.kind)),
+        "stacking_kind": str(site.kind).lower(),
         "support_symbols": support_symbols,
         "support_env": support_env,
         "support_size": len(support),

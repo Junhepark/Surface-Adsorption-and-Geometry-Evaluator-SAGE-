@@ -5,7 +5,7 @@ import zipfile
 from ase.io import read
 
 from ocp_app.core.structure_ops import atoms_to_cif_bytes
-from ocp_app.core.ads_sites import oxide_surface_seed_position, expand_oxide_channels_for_adsorbate, ANION_SYMBOLS
+from ocp_app.core.ads_sites import oxide_surface_seed_position, expand_oxide_channels_for_adsorbate, ANION_SYMBOLS, CATION_EXCLUDED_SYMBOLS
 from ocp_app.core.co2rr_registry import (
     CO2RR_TEMPLATE_FILES,
     get_co2rr_adsorbate_spec,
@@ -189,7 +189,7 @@ def _select_surface_oxygen_for_reduction_h_preview(
         zmax = float(np.max(pos[:, 2]))
         raw = []  # (dxy, dz_from_top, index)
         for i, (sym, p) in enumerate(zip(syms, pos)):
-            if str(sym) not in ANION_SYMBOLS:
+            if str(sym) != "O":
                 continue
             dz_from_top = zmax - float(p[2])
             if dz_from_top > float(z_window):

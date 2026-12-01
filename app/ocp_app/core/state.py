@@ -1,4 +1,6 @@
 import os
+import hashlib
+import json
 import re
 from collections import Counter
 
@@ -81,9 +83,25 @@ def _atoms_signature(atoms) -> tuple:
     except Exception:
         lengths = ("?", "?", "?")
         angles = ("?", "?", "?")
-    return (len(atoms), atoms.get_chemical_formula(), lengths, angles)
+    geometry = {"numbers": atoms.numbers.tolist(), "positions": np.round(atoms.positions, 9).tolist(),
+                "cell": np.round(atoms.cell.array, 9).tolist(), "pbc": atoms.pbc.tolist(),
+                "constraints": [constraint.todict() for constraint in atoms.constraints],
+                "calculation_metadata": {key: atoms.info[key] for key in
+                    ("charge", "spin", "total_charge", "net_charge", "multiplicity", "spin_multiplicity", "occupancy")
+                    if key in atoms.info},
+                "initial_charges": atoms.get_initial_charges().tolist(),
+                "initial_magmoms": atoms.get_initial_magnetic_moments().tolist()}
+    digest = hashlib.sha256(json.dumps(geometry, sort_keys=True,
+        default=lambda value: value.tolist()).encode()).hexdigest()
+    return (len(atoms), atoms.get_chemical_formula(), lengths, angles, digest)
 
 def _reset_prepared_from_working():
+    for key in list(st.session_state):
+        if key.startswith("surface_orientation_"):
+            st.session_state.pop(key, None)
+    st.session_state["surface_setup_stage"] = 0
+    for key in ("capture_last_run", "capture_site_preview_bundle", "capture_verification_archive"):
+        st.session_state.pop(key, None)
     working = st.session_state.get("atoms_tuned") or st.session_state.get("atoms_loaded")
     if working is None:
         st.session_state["atoms_prepared"] = None
@@ -111,7 +129,14 @@ def _ensure_prepared_uptodate():
     if working is None:
         return
     sig = _atoms_signature(working)
-    if st.session_state.get("atoms_prepared") is None or st.session_state.get("prepared_source_sig") != sig:
+    previous = st.session_state.get("prepared_source_sig")
+    if (st.session_state.get("atoms_prepared") is not None and isinstance(previous, tuple)
+            and len(previous) == 4 and previous == sig[:4]):
+        # Preserve existing surface engineering on upgrade; direction is reviewed
+        # before later workflow stages can be re-entered.
+        st.session_state["prepared_source_sig"] = sig
+        return
+    if st.session_state.get("atoms_prepared") is None or previous != sig:
         _reset_prepared_from_working()
 
 def _push_prepared_update(atoms_new, action: str, meta: dict | None = None):
@@ -178,4 +203,3 @@ def ensure_tune_defaults_from_structure(atoms):
         st.session_state["rt_el2_basic"] = el2
         st.session_state["rt_el1_adv"] = el1
         st.session_state["rt_el2_adv"] = el2
-

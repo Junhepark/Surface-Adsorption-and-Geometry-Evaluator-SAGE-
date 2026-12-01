@@ -3,11 +3,30 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from pathlib import Path
 
 from ase.build import molecule
 from ase.io import read, write
 from ase.optimize import BFGS
+
+
+def reference_cache_signature(calc, files, settings):
+    """Fingerprint explicitly identified calculators and reference files.
+
+    Unidentified calculators do not reuse energy caches. Legacy energy-only
+    metadata is recomputed rather than silently attributed to a new model.
+    """
+    identity = getattr(calc, 'sage_cache_identity', None)
+    if identity is None:
+        return None
+    payload = {'calculator': identity, 'settings': settings, 'structures': {}}
+    for name, path in sorted(files.items()):
+        path = Path(path)
+        payload['structures'][str(name)] = (hashlib.sha256(path.read_bytes()).hexdigest()
+                                           if path.is_file() else None)
+    encoded = json.dumps(payload, sort_keys=True, default=str).encode('utf-8')
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _ensure_pbc3_gas(a, vac_z: float = 10.0):
@@ -49,11 +68,14 @@ def get_gas_ref(
     meta_path = ref_dir / f"{species}_meta.json"
     meta_key = f"E_{species} (eV)"
 
-    # 1) Both CIF and meta exist → reuse directly
+    settings = {'species': species, 'vac_z': float(vac_z), 'steps': int(steps), 'fmax': float(fmax)}
+    signature = reference_cache_signature(calc, {species: cif_path}, settings)
+    # Reuse only a matching, successfully converged reference calculation.
     if cif_path.is_file() and meta_path.is_file():
         a = read(cif_path)
         meta = json.loads(meta_path.read_text())
-        if meta_key in meta:
+        if (meta_key in meta and signature is not None
+                and meta.get('cache_signature') == signature and meta.get('converged') is True):
             E = float(meta[meta_key])
             return a, E
 
@@ -69,8 +91,11 @@ def get_gas_ref(
     a = _ensure_pbc3_gas(a, vac_z=vac_z)
     a.calc = calc
 
+    converged = False
     if steps > 0:
-        BFGS(a, logfile=None).run(fmax=fmax, steps=steps)
+        converged = bool(BFGS(a, logfile=None).run(fmax=fmax, steps=steps))
+        if not converged:
+            raise RuntimeError(f'{species} reference relaxation did not converge.')
 
     E = float(a.get_potential_energy())
 
@@ -81,6 +106,8 @@ def get_gas_ref(
         "vac_z(Å)": float(vac_z),
         "steps": int(steps),
         "fmax": float(fmax),
+        "converged": converged,
+        "cache_signature": reference_cache_signature(calc, {species: cif_path}, settings),
     }
     meta_path.write_text(json.dumps(meta, indent=2))
 
