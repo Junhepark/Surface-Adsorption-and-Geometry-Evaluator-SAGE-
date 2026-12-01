@@ -75,7 +75,7 @@ def test_manual_candidate_records_initialization_metadata():
         depth="surface",
     )
     meta = cand.recipe.parameters["local_geometry_adjustment"]
-    assert meta["method"] == "radius_guided_local_initialization"
+    assert meta["method"] == "metallic_radius_guided_local_initialization"
     assert meta["n_moved_atoms"] > 0
 
 
@@ -90,6 +90,6 @@ def test_automatic_candidates_apply_initialization_to_every_candidate():
     assert candidates
     assert all(
         c.recipe.parameters["local_geometry_adjustment"]["method"]
-        == "radius_guided_local_initialization"
+        == "metallic_radius_guided_local_initialization"
         for c in candidates
     )
